@@ -10,7 +10,7 @@ module.exports = {
     const content = message.content;
 
     const urlMatch = content.match(
-      /https?:\/\/(www\.)?(twitter|x|fixupx|cunnyx|vxtwitter|fxtwitter)\.com\/([a-zA-Z0-9_]+)\/status\/([0-9]+)/,
+      /https?:\/\/(www\.)?(twitter|x|fixupx|cunnyx|vxtwitter|fxtwitter|fixvx)\.com\/([a-zA-Z0-9_]+)\/status\/([0-9]+)/,
     );
 
     if (urlMatch && !content.includes("||")) {
@@ -28,7 +28,7 @@ module.exports = {
       const isGenericI = username === "i";
 
       const uniqueKey = `${username}/status/${tweetId}`;
-      let fixedUrl = `https://fixupx.com/${username}/status/${tweetId}`;
+      let fixedUrl = `https://fixvx.com/${username}/status/${tweetId}`;
 
       if (isEn) {
         fixedUrl += "/en";
