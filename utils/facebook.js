@@ -1,7 +1,11 @@
 const axios = require("axios");
+const FacebookCache = require("./facebookCache");
 
 const MAX_FILE_SIZE = 25 * 1024 * 1024;
 const REQUEST_TIMEOUT = 30000;
+
+// A page known to be missing the target must never fall through to page-wide media search.
+class FacebookUnavailable extends Error {}
 
 const decodeHtmlEntitiesFull = (str) => {
   if (!str) return "";
@@ -33,39 +37,24 @@ const parseMetaTags = (html) => {
     title: null,
   };
 
-  const ogTypeMatch = html.match(/<meta\s+property="og:type"\s+content="([^"]+)"/i);
-  if (ogTypeMatch) meta.ogType = decodeHtmlEntitiesFull(ogTypeMatch[1]);
-
-  const ogTitleMatch = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i);
-  if (ogTitleMatch) meta.ogTitle = decodeHtmlEntitiesFull(ogTitleMatch[1]);
-
-  const ogDescMatch = html.match(/<meta\s+property="og:description"\s+content="([^"]+)"/i);
-  if (ogDescMatch) meta.ogDescription = decodeHtmlEntitiesFull(ogDescMatch[1]);
-
-  const ogUrlMatch = html.match(/<meta\s+property="og:url"\s+content="([^"]+)"/i);
-  if (ogUrlMatch) meta.ogUrl = decodeHtmlEntitiesFull(ogUrlMatch[1]);
-
-  const ogImageMatch = html.match(/<meta\s+property="og:image"\s+content="([^"]+)"/i);
-  if (ogImageMatch) meta.ogImage = decodeHtmlEntitiesFull(ogImageMatch[1]);
-
-  const ogImageAltMatch = html.match(/<meta\s+property="og:image:alt"\s+content="([^"]+)"/i);
-  if (ogImageAltMatch) meta.ogImageAlt = decodeHtmlEntitiesFull(ogImageAltMatch[1]);
-
-  const canonicalMatch = html.match(/<link\s+rel="canonical"\s+href="([^"]+)"/i);
-  if (canonicalMatch) meta.canonicalUrl = decodeHtmlEntitiesFull(canonicalMatch[1]);
-
-  const twitterTitleMatch = html.match(/<meta\s+name="twitter:title"\s+content="([^"]+)"/i);
-  if (twitterTitleMatch) meta.twitterTitle = decodeHtmlEntitiesFull(twitterTitleMatch[1]);
-
-  const twitterDescMatch = html.match(/<meta\s+name="twitter:description"\s+content="([^"]+)"/i);
-  if (twitterDescMatch) meta.twitterDescription = decodeHtmlEntitiesFull(twitterDescMatch[1]);
-
-  const twitterImageMatch = html.match(/<meta\s+name="twitter:image"\s+content="([^"]+)"/i);
-  if (twitterImageMatch) meta.twitterImage = decodeHtmlEntitiesFull(twitterImageMatch[1]);
-
-  const descMatch = html.match(/<meta\s+name="description"\s+content="([^"]+)"/i);
-  if (descMatch) meta.description = decodeHtmlEntitiesFull(descMatch[1]);
-
+  // Facebook varies attribute order and quoting between share pages and posts.
+  const headEnd = html.search(/<\/head\s*>/i);
+  const head = headEnd < 0 ? html : html.slice(0, headEnd);
+  const fields = {
+    "og:type": "ogType", "og:title": "ogTitle", "og:description": "ogDescription",
+    "og:url": "ogUrl", "og:image": "ogImage", "og:image:alt": "ogImageAlt",
+    "twitter:title": "twitterTitle", "twitter:description": "twitterDescription",
+    "twitter:image": "twitterImage", description: "description",
+  };
+  for (const [tag] of head.matchAll(/<(?:meta|link)\b[^>]*>/gi)) {
+    const attrs = {};
+    for (const [, name, , value] of tag.matchAll(/\s([\w:-]+)\s*=\s*(["'])(.*?)\2/gs)) {
+      attrs[name.toLowerCase()] = decodeHtmlEntitiesFull(value);
+    }
+    if (attrs.rel?.toLowerCase() === "canonical" && attrs.href) meta.canonicalUrl ??= attrs.href;
+    const name = (attrs.property || attrs.name)?.toLowerCase();
+    if (Object.hasOwn(fields, name) && attrs.content) meta[fields[name]] ??= attrs.content;
+  }
   const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
   if (titleMatch) meta.title = decodeHtmlEntitiesFull(titleMatch[1]);
 
@@ -135,35 +124,55 @@ const targetVideoId = (rawUrl) => {
   return null;
 };
 
-/// Which parser handles this URL, and the URL to fetch. facebed-rusty: routes.rs.
-/// Only BARE /videos/<id> becomes a reel — <page>/videos/<slug>/<id> is a real
-/// video viewer page and needs the watch parser.
-const classifyFacebookUrl = (rawUrl) => {
-  let parsed;
+// Resolve links relative to their source, then validate before sending cookies.
+function facebookPageUrl(rawUrl, base) {
   try {
-    parsed = new URL(rawUrl);
+    const url = new URL(rawUrl, base);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.port ||
+        !/^(?:(?:www|m|mbasic|web)\.)?facebook\.com$/.test(url.hostname)) return null;
+    url.protocol = "https:";
+    url.hostname = "www.facebook.com";
+    url.hash = "";
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+// Rewrite the path before dispatch so comment links retain their target.
+const classifyFacebookUrl = (rawUrl) => {
+  let url;
+  try {
+    url = new URL(rawUrl);
   } catch {
     return { kind: "post", url: rawUrl };
   }
-  const path = parsed.pathname;
+  const path = url.pathname;
+  const query = url.searchParams;
+  const group = path.match(/^\/groups\/([^/]+)\/?$/);
+  const postId = query.get("multi_permalinks");
+  const photo = path.match(/^\/[\w.-]+\/photos\/[^/]+\/(\d+)\/?$/);
+  const video = path.match(/^\/videos\/(?:[^/]+\/)?(\d+)\/?$/);
+  const reel = path.match(/^\/reel\/\d+\/(\d+)\/?$/);
+  if (group && postId && /^[a-zA-Z0-9]+$/.test(postId)) {
+    url.pathname = "/groups/" + group[1] + "/posts/" + postId + "/";
+    query.delete("multi_permalinks");
+  } else if (photo) {
+    url.pathname = "/photo.php";
+    query.set("fbid", photo[1]);
+  } else if (video || reel) {
+    url.pathname = "/reel/" + (video || reel)[1];
+  }
 
-  if (parsed.searchParams.getAll("type").some((t) => t.includes("3"))) {
-    return { kind: "photocom", url: rawUrl };
-  }
-  if (parsed.searchParams.get("comment_id")) return { kind: "comment", url: rawUrl };
-  if (/^\/stories\/\d+\/[A-Za-z0-9=_-]+/.test(path)) return { kind: "stories", url: rawUrl };
-
-  const bareVideo = path.match(/^\/videos\/(?:[^/]+\/)?(\d+)/);
-  if (bareVideo) {
-    parsed.pathname = `/reel/${bareVideo[1]}`;
-    return { kind: "reel", url: parsed.toString() };
-  }
-  if (/^\/reel\/\d+/.test(path)) return { kind: "reel", url: rawUrl };
-  if (/^\/photo(\.php)?\/?$/.test(path)) return { kind: "photo", url: rawUrl };
-  if (/^\/watch/.test(path) || /^\/[a-zA-Z0-9\-._]+\/videos\/(?:[^/]+\/)?\d+/.test(path)) {
-    return { kind: "watch", url: rawUrl };
-  }
-  return { kind: "post", url: rawUrl };
+  let kind = "post";
+  const isPhoto = /^\/photo(?:\.php)?\/?$/.test(url.pathname);
+  if (isPhoto && query.getAll("type").includes("3")) kind = "photocom";
+  else if (query.get("comment_id")) kind = "comment";
+  else if (/^\/stories\/\d+\/[A-Za-z0-9=_-]+\/?$/.test(url.pathname)) kind = "stories";
+  else if (/^\/reel\/\d+\/?$/.test(url.pathname)) kind = "reel";
+  else if (isPhoto) kind = "photo";
+  else if (/^\/(?:watch\/?|[\w.-]+\/videos\/(?:[^/]+\/)?\d+\/?)$/.test(url.pathname)) kind = "watch";
+  return { kind, url: url.href };
 };
 
 /// Group posts are the only place facebed trusts author markdown.
@@ -281,13 +290,13 @@ function hasKeys(obj, ...keys) {
   return keys.every(key => findFirstByKey(obj, key) !== undefined);
 }
 
-function findLastByKey(obj, key) {
-  const results = findAllByKey(obj, key);
-  if (results.length === 0) return undefined;
-  return results[results.length - 1];
-}
-
 const QUALITY_RANK = { HD: 0, SD: 1 };
+
+function progressiveUrls(list) {
+  if (!Array.isArray(list)) return [];
+  const rank = item => QUALITY_RANK[item?.metadata?.quality] ?? 2;
+  return [...list].sort((a, b) => rank(a) - rank(b)).map(item => item?.progressive_url);
+}
 
 /// Every playable URL under `node`, best-quality-first. Mirrors facebed-rusty
 /// video_link_in_node (parsers/util.rs) but keeps ALL variants so an oversized
@@ -302,12 +311,7 @@ const videoCandidatesInNode = (node) => {
 
   for (const fragment of findAllByKey(node, "videoDeliveryResponseFragment")) {
     for (const list of findAllByKey(fragment, "progressive_urls")) {
-      if (!Array.isArray(list)) continue;
-      const ranked = [...list].sort(
-        (a, b) =>
-          (QUALITY_RANK[a?.metadata?.quality] ?? 2) - (QUALITY_RANK[b?.metadata?.quality] ?? 2)
-      );
-      for (const entry of ranked) push(entry?.progressive_url);
+      for (const url of progressiveUrls(list)) push(url);
     }
   }
 
@@ -345,60 +349,34 @@ const thumbnailInNode = (node) => {
   return null;
 };
 
-function humanFormat(num) {
-  if (num === null || num === undefined) return null;
-  if (typeof num === 'number' || /^\d+$/.test(String(num))) {
-    num = parseFloat(parseFloat(num).toPrecision(3));
-    let magnitude = 0;
-    while (Math.abs(num) >= 1000) {
-      magnitude += 1;
-      num /= 1000.0;
-    }
-    const suffixes = ['', 'K', 'M', 'B', 'T'];
-    const formatted = parseFloat(num.toFixed(6)).toString();
-    return `${formatted}${suffixes[magnitude]}`;
-  }
-  return String(num);
+const countFormat = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 });
+
+function humanFormat(value) {
+  if (value == null || value === "null") return null;
+  const match = String(value).trim().match(/^(\d+(?:[.,]\d+)?)([KMBT])?$/i);
+  if (!match || (!match[2] && /\D/.test(match[1]))) return String(value);
+  const suffix = ["", "K", "M", "B", "T"];
+  const power = suffix.indexOf(match[2]?.toUpperCase() || "");
+  const count = Math.round(Number(match[1].replace(",", ".")) * 1000 ** power);
+  if (count < 1_000_000) return countFormat.format(count);
+  let index = 2;
+  while (index < 4 && Math.round(count / 1000 ** (index - 1)) >= 1_000_000) index++;
+  return Number((count / 1000 ** index).toFixed(3)) + suffix[index];
 }
 
+// Parse each script once. Callers can sort a shallow copy for size-based lookups.
 const getJsonBlocks = (html, sort = true) => {
   const blocks = [];
-  const scriptPattern = /<script[^>]*type="application\/json"[^>]*data-content-len="(\d+)"[^>]*data-sjs[^>]*>([^<]+)<\/script>/gi;
-  let match;
-  
-  while ((match = scriptPattern.exec(html)) !== null) {
+  for (const [, attributes, json] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    if (!/\bdata-sjs\b/i.test(attributes) || !/\btype=["']application\/json["']/i.test(attributes)) continue;
+    const length = attributes.match(/\bdata-content-len=["'](\d+)["']/i);
     try {
-      const contentLen = parseInt(match[1], 10);
-      const jsonContent = match[2];
-      blocks.push({ contentLen, json: jsonContent, parsed: null });
-    } catch (e) {}
-  }
-  
-  const altPattern = /<script[^>]*data-sjs[^>]*data-content-len="(\d+)"[^>]*type="application\/json"[^>]*>([^<]+)<\/script>/gi;
-  while ((match = altPattern.exec(html)) !== null) {
-    try {
-      const contentLen = parseInt(match[1], 10);
-      const jsonContent = match[2];
-      if (!blocks.some(b => b.json === jsonContent)) {
-        blocks.push({ contentLen, json: jsonContent, parsed: null });
-      }
-    } catch (e) {}
-  }
-  
-  if (sort) {
-    blocks.sort((a, b) => b.contentLen - a.contentLen);
-  }
-  
-  return blocks.map(b => {
-    if (!b.parsed) {
-      try {
-        b.parsed = JSON.parse(b.json);
-      } catch (e) {
-        b.parsed = null;
-      }
+      blocks.push({ contentLen: Number(length?.[1] || json.length), json, parsed: JSON.parse(json) });
+    } catch {
+      // Ignore malformed preloads and keep the usable blocks.
     }
-    return { ...b };
-  }).filter(b => b.parsed !== null);
+  }
+  return sort ? blocks.sort((a, b) => b.contentLen - a.contentLen) : blocks;
 };
 
 const POST_ID_RE =
@@ -421,7 +399,8 @@ const canonicalStoryPostId = (storyUrl) => {
   }
   if (!/(^|\.)facebook\.com$/.test(parsed.hostname)) return null;
 
-  const segments = parsed.pathname.replace(/^\/|\/$/g, '').split('/').filter(Boolean);
+  const segments = parsed.pathname.replace(/^\/|\/$/g, '').split('/');
+  if (segments.some(segment => !segment)) return null;
   const [a, b, c, d] = segments;
 
   if (a === 'groups' && (c === 'posts' || c === 'permalink') && segments.length === 4) {
@@ -448,117 +427,64 @@ const storyMatchesPostId = (story, postId) =>
   String(story?.post_id ?? '') === String(postId) ||
   (typeof story?.wwwURL === 'string' && canonicalStoryPostId(story.wwwURL) === String(postId));
 
-/// Pick the block holding the REQUESTED story. Pages with several stories
-/// (group feeds, related posts) otherwise hand back whichever came first.
-/// Deviation from facebed: it returns nothing when an id is given and no block
-/// matches; we still fall back to the first reaction block, so a Facebook shape
-/// change degrades instead of breaking.
+// The shared pfbid can differ from the page's own permalink. Only use
+// node_v2 as a fallback after searching all blocks for an exact match.
 function getPostJson(jsonBlocks, postId, canonicalPostId) {
-  if (postId) {
-    for (const block of jsonBlocks) {
-      const mentionsCandidate =
-        block.json.includes(postId) || (canonicalPostId && block.json.includes(canonicalPostId));
-      if (!mentionsCandidate) continue;
-
-      let story;
-      try {
-        story = getRootNode(block.parsed)?.content?.story;
-      } catch (e) {
-        continue;
-      }
-      if (!story) continue;
-      if (
-        storyMatchesPostId(story, postId) ||
-        (canonicalPostId && storyMatchesPostId(story, canonicalPostId))
-      ) {
-        return block.parsed;
-      }
+  if (!postId) {
+    const legacy = jsonBlocks.find(block => hasKeys(block.parsed, "i18n_reaction_count"));
+    if (legacy) return legacy.parsed;
+  }
+  const permalinks = [];
+  for (const { parsed, json } of jsonBlocks) {
+    if (json && !json.includes("story")) continue;
+    const root = getRootNode(parsed);
+    const story = root?.content?.story;
+    if (!story) continue;
+    if ((postId && storyMatchesPostId(story, postId)) ||
+        (canonicalPostId && storyMatchesPostId(story, canonicalPostId))) return parsed;
+    if (postId?.startsWith("pfbid") && findFirstByKey(parsed, "data")?.node_v2?.comet_sections === root) {
+      permalinks.push(parsed);
     }
   }
-
-  for (const block of jsonBlocks) {
-    if (hasKeys(block.parsed, 'i18n_reaction_count')) {
-      return block.parsed;
-    }
-  }
-  throw new Error('cannot find post json');
+  if (permalinks.length === 1) return permalinks[0];
+  throw new Error("cannot find post json");
 }
 
 function getRootNode(postJson) {
-  const workNormalPost = () => {
-    const dataBlob = findFirstByKey(postJson, 'data');
-    if (!dataBlob || typeof dataBlob !== 'object') return null;
-    if ('comet_ufi_summary_and_actions_renderer' in dataBlob) {
-      return dataBlob;
-    }
-    if ('node_v2' in dataBlob && dataBlob.node_v2?.comet_sections) {
-      return dataBlob.node_v2.comet_sections;
-    }
-    if ('node' in dataBlob && dataBlob.node?.comet_sections) {
-      return dataBlob.node.comet_sections;
-    }
-    return null;
-  };
-
-  const workGroupPost = () => {
-    const hoistedFeed = findFirstByKey(postJson, 'group_hoisted_feed');
-    if (!hoistedFeed) return null;
-    const cometSection = findFirstByKey(hoistedFeed, 'comet_sections');
-    return cometSection || null;
-  };
-
-  const methods = [workNormalPost, workGroupPost];
-
-  for (const method of methods) {
-    try {
-      const ret = method();
-      if (ret) return ret;
-    } catch (e) {
-      continue;
-    }
-  }
-
-  throw new Error('Cannot process post - no root node found');
+  const data = findFirstByKey(postJson, "data");
+  if (data?.content?.story && data.comet_ufi_summary_and_actions_renderer) return data;
+  return data?.node_v2?.comet_sections || data?.node?.comet_sections ||
+    findFirstByKey(findFirstByKey(postJson, "group_hoisted_feed"), "comet_sections");
 }
 
-/// Newer pages zero out the legacy i18n_* fields and put the real numbers in
-/// feedback.adaptive_ufi_action_renderers[]. facebed-rusty: parsers/util.rs.
-function getInteractionCounts(postJson, postId) {
-  const renderers = findAllByKey(postJson, 'comet_ufi_summary_and_actions_renderer');
-  const focal =
-    (postId &&
-      renderers.find(
-        (r) => String(r?.feedback?.subscription_target_id ?? '') === String(postId)
-      )) ||
-    renderers[0];
-
+// Match feedback against the URL, canonical permalink, and numeric story ID.
+function getInteractionCounts(postJson, ...ids) {
+  const targets = new Set(ids.filter(id => id != null).map(String));
+  const renderers = findAllByKey(postJson, "comet_ufi_summary_and_actions_renderer")
+    .filter(renderer => renderer?.feedback);
+  const focal = renderers.find(r => targets.has(String(r.feedback.subscription_target_id))) ||
+    (!targets.size || (renderers.length === 1 && renderers[0].feedback.subscription_target_id == null)
+      ? renderers[0] : null);
   const fb = focal?.feedback;
   if (!fb) return { likes: null, comments: null, shares: null };
 
-  const adaptive = Array.isArray(fb.adaptive_ufi_action_renderers)
-    ? fb.adaptive_ufi_action_renderers
-    : [];
-  const fromAdaptive = (key, pick) => {
+  const adaptive = fb.adaptive_ufi_action_renderers;
+  const firstCount = (key, read) => {
+    if (!Array.isArray(adaptive)) return null;
     for (const item of adaptive) {
-      const value = pick(findFirstByKey(item, key));
-      if (value != null) return humanFormat(value);
+      const count = read(findFirstByKey(item, key));
+      if (count != null) return count;
     }
-    return null;
   };
-
-  const likes =
-    fromAdaptive('reaction_count', (n) => n?.count) ??
-    (fb.i18n_reaction_count != null ? String(fb.i18n_reaction_count) : null);
-  const shares =
-    fromAdaptive('share_count', (n) => n?.count) ??
-    (fb.i18n_share_count != null ? String(fb.i18n_share_count) : null);
-  const comments =
-    fromAdaptive('comment_rendering_instance', (n) => n?.comments?.total_count) ??
-    (fb.comment_rendering_instance?.comments?.total_count != null
-      ? String(fb.comment_rendering_instance.comments.total_count)
-      : null);
-
-  return { likes, comments, shares };
+  const summary = findFirstByKey(focal, "comments_count_summary_renderer");
+  const comments = firstCount("comment_rendering_instance", n => n?.comments?.total_count)
+    ?? fb.total_comment_count ?? fb.comment_rendering_instance?.comments?.total_count
+    ?? findFirstByKey(summary, "comment_rendering_instance")?.comments?.total_count;
+  const shares = firstCount("share_count", n => n?.count) ?? fb.share_count?.count
+    ?? (typeof fb.share_count !== "object" ? fb.share_count : null) ?? fb.i18n_share_count;
+  const likes = firstCount("reaction_count", n => n?.count)
+    ?? fb.reaction_count?.count ?? fb.i18n_reaction_count;
+  return { likes: humanFormat(likes), comments: humanFormat(comments), shares: humanFormat(shares) };
 }
 
 function getGroupNameFromJson(jsonBlocks) {
@@ -732,375 +658,309 @@ function extractPostDate(rootNode) {
   return null;
 }
 
-/// Bug-1 fix: match creation_story on ANY modern video marker, not on the
-/// long-gone browser_native_sd_url. facebed-rusty: parsers/reels.rs.
-const findReelContentNode = (jsonBlocks) => {
-  for (const block of jsonBlocks) {
-    for (const cs of findAllByKey(block.parsed, 'creation_story')) {
-      if (!cs || typeof cs !== 'object') continue;
-      if (
-        hasKeys(cs, 'short_form_video_context') ||
-        findFirstByKey(cs, 'videoDeliveryResponseFragment') !== undefined ||
-        findFirstByKey(cs, 'videoDeliveryLegacyFields') !== undefined ||
-        findFirstByKey(cs, 'playable_url') !== undefined
-      ) {
-        return cs;
-      }
-    }
-  }
-  return null;
-};
+const ownerHasName = owner => typeof owner?.name === "string" && !!owner.name.trim();
 
-const ownerHasName = (owner) => typeof owner?.name === 'string' && owner.name.length > 0;
-
-const ownerFromNode = (node) => {
-  const ctxOwner = findFirstByKey(node, 'short_form_video_context')?.video_owner;
-  if (ownerHasName(ctxOwner)) return ctxOwner;
-  for (const key of ['video_owner', 'owner']) {
-    if (ownerHasName(node?.[key])) return node[key];
+function ownerFromNode(node) {
+  const context = node?.short_form_video_context;
+  const candidates = [context?.video_owner, node?.video_owner, node?.owner, node?.owning_profile,
+    node?.owner_as_page, node?.actors?.[0]];
+  for (const candidate of candidates) {
+    if (ownerHasName(candidate)) return candidate;
+    if (ownerHasName(candidate?.owner_as_page)) return candidate.owner_as_page;
   }
-  for (const key of ['video_owner', 'owner']) {
-    for (const owner of findAllByKey(node, key)) {
-      if (ownerHasName(owner)) return owner;
-    }
-  }
-  return null;
-};
+  // Search inside the selected video's own context, not sibling suggestions.
+  return findAllByKey(context, "video_owner").find(ownerHasName) || null;
+}
 
 const blockMentionsId = (node, id) =>
-  !!id && findAllByKey(node, 'id').some((value) => String(value) === String(id));
+  !!id && findAllByKey(node, "id").some(value => String(value) === String(id));
 
-/// FB pages carry unrelated owner objects for sidebars and recommendations —
-/// prefer the one attached to the matched video.
-const findOwnerWithName = (jsonBlocks, contentNode, videoId) => {
-  const direct = ownerFromNode(contentNode);
-  if (direct) return direct;
-  if (videoId) {
-    for (const block of jsonBlocks) {
-      if (!blockMentionsId(block.parsed, videoId)) continue;
-      const owner = ownerFromNode(block.parsed);
-      if (owner) return owner;
-    }
-  }
-  for (const block of jsonBlocks) {
-    const owner = ownerFromNode(block.parsed);
-    if (owner) return owner;
-  }
-  return null;
-};
+// Never recursively collect playback URLs under a matched video. A recommended
+// video can itself be a descendant of the requested video, even inside a fragment.
+function directVideoCandidates(node) {
+  const progressive = node?.videoDeliveryResponseFragment?.videoDeliveryResponseResult?.progressive_urls;
+  const legacy = node?.videoDeliveryLegacyFields;
+  const urls = progressiveUrls(progressive);
+  urls.push(legacy?.browser_native_hd_url, legacy?.browser_native_sd_url,
+    node?.playable_url_quality_hd, node?.playable_url);
+  return [...new Set(urls.filter(url => typeof url === "string" && /^https?:\/\//.test(url)))];
+}
 
-const findShareableUrl = (jsonBlocks) => {
-  for (const block of jsonBlocks) {
-    for (const ctx of findAllByKey(block.parsed, 'short_form_video_context')) {
-      if (typeof ctx?.shareable_url === 'string' && ctx.shareable_url) return ctx.shareable_url;
-    }
-  }
-  return null;
-};
+const directThumbnail = node =>
+  node?.preferred_thumbnail?.image?.uri || node?.thumbnailImage?.uri || node?.image?.uri;
 
-const findCreationTime = (jsonBlocks) => {
-  for (const block of jsonBlocks) {
-    for (const ct of findAllByKey(block.parsed, 'creation_time')) {
-      const parsedTime = parseInt(ct, 10);
-      if (!Number.isNaN(parsedTime)) return parsedTime;
+function videoDate(node) {
+  const story = node?.creation_story;
+  const metadata = story?.comet_sections?.metadata;
+  const entry = Array.isArray(metadata) && metadata.find(item => item?.story?.creation_time);
+  return Number(node?.creation_time || story?.creation_time || entry?.story?.creation_time) || null;
+}
+
+function findReelContentNode(blocks, videoId) {
+  for (const { parsed } of blocks) {
+    for (const story of findAllByKey(parsed, "creation_story")) {
+      if (!story || (videoId && String(story.id) !== String(videoId))) continue;
+      if (story.short_form_video_context || directVideoCandidates(story).length ||
+          Array.isArray(story.attachments)) return story;
     }
   }
   return null;
-};
+}
 
-const findMessageText = (jsonBlocks) => {
-  for (const block of jsonBlocks) {
-    for (const msg of findAllByKey(block.parsed, 'message')) {
-      if (typeof msg?.text === 'string' && msg.text) return msg.text;
+function reelCounts(objects, id, instagram) {
+  // Some pages split the reaction button and comment/share counts into
+  // siblings of video.id. Check each field independently of object order.
+  const feedback = [];
+  for (const node of objects) {
+    if (String(node.id) !== id && String(node.video?.id) !== id) continue;
+    feedback.push(node.feedback, node.fb_reel_react_button?.story?.feedback);
+    for (const value of Object.values(node)) {
+      if (value?.id == null || String(value.id) === id) feedback.push(value?.feedback);
     }
   }
-  return '';
-};
-
-const findVideoCandidates = (jsonBlocks, contentNode) => {
-  const fromContent = videoCandidatesInNode(contentNode);
-  if (fromContent.length > 0) return fromContent;
-  for (const block of jsonBlocks) {
-    const candidates = videoCandidatesInNode(block.parsed);
-    if (candidates.length > 0) return candidates;
-  }
-  return [];
-};
-
-function parseReelContent(jsonBlocks) {
-  const contentNode = findReelContentNode(jsonBlocks);
-  if (!contentNode) throw new Error('Invalid reels link (cn)');
-
-  const videoId = contentNode.id;
-  const videoCandidates = findVideoCandidates(jsonBlocks, contentNode);
-  if (videoCandidates.length === 0) throw new Error('Invalid reels link (vn)');
-
-  const ownerInfo = findOwnerWithName(jsonBlocks, contentNode, videoId);
-  if (!ownerInfo) throw new Error('Invalid reels link (owner)');
-
-  const isIg = ownerInfo.__typename?.startsWith('InstagramUser') || false;
-  const opName = isIg && ownerInfo.username ? `📷 @${ownerInfo.username}` : ownerInfo.name;
-
-  const postUrl =
-    contentNode.short_form_video_context?.shareable_url || findShareableUrl(jsonBlocks) || null;
-  const postDate =
-    (contentNode.creation_time != null ? parseInt(contentNode.creation_time, 10) : null) ??
-    findCreationTime(jsonBlocks);
-  const postText = contentNode.message?.text || findMessageText(jsonBlocks);
-
-  let likes = null;
-  let comments = null;
-  let shares = null;
-
-  try {
-    const reactionBlocks = jsonBlocks
-      .filter((block) => hasKeys(block.parsed, 'unified_reactors'))
-      .filter((block) => blockMentionsId(block.parsed, videoId))
-      .map((block) => block.parsed);
-
-    if (reactionBlocks.length > 0) {
-      const bloc = reactionBlocks[0];
-      let firstFb = findFirstByKey(bloc, 'feedback');
-      let lastFb = findLastByKey(bloc, 'feedback');
-
-      if (firstFb && lastFb) {
-        if (JSON.stringify(firstFb).includes('cross_universe_feedback_info')) {
-          const temp = firstFb;
-          firstFb = lastFb;
-          lastFb = temp;
-        }
-
-        const reactorCount = firstFb.unified_reactors?.count;
-        if (reactorCount != null) likes = humanFormat(reactorCount);
-
-        if (isIg && lastFb.cross_universe_feedback_info) {
-          const igCmts = lastFb.cross_universe_feedback_info.ig_comment_count;
-          if (igCmts != null) comments = humanFormat(igCmts);
-        } else if (lastFb.total_comment_count != null) {
-          comments = humanFormat(lastFb.total_comment_count);
-        }
-
-        if (lastFb.share_count_reduced != null) shares = humanFormat(lastFb.share_count_reduced);
-      }
-    }
-  } catch (e) {
-    console.error('[Facebook] Error getting reel reaction counts:', e.message);
-  }
-
+  const read = pick => humanFormat(feedback.filter(Boolean).map(pick).find(count => count != null));
   return {
-    authorName: opName,
-    text: postText,
-    postUrl,
-    postDate: postDate ?? null,
-    videoCandidates,
-    thumbnail: thumbnailInNode(contentNode),
-    likes,
-    comments,
-    shares,
+    likes: read(f => f.unified_reactors?.count ?? f.reaction_count?.count ??
+      f.cross_universe_feedback_info?.aggregated_reaction_count ?? f.cross_universe_feedback_info?.ig_reaction_count),
+    comments: read(f => (instagram ? f.cross_universe_feedback_info?.ig_comment_count : null) ?? f.total_comment_count),
+    shares: read(f => f.share_count?.count ?? f.share_count_reduced),
   };
 }
 
-const watchContentNode = (jsonBlocks, videoId) => {
-  const hasWatchKeys = (data) =>
-    data && hasKeys(data, 'comment_rendering_instance', 'video_view_count_renderer');
+function parseReelContent(jsonBlocks, videoId) {
+  const story = findReelContentNode(jsonBlocks, videoId);
+  const id = String(videoId || story?.id || "");
+  const objects = jsonBlocks.flatMap(b => collectObjects(b.parsed));
+  const targets = objects.filter(node => String(node.id) === id);
+  const playable = targets.filter(node => directVideoCandidates(node).length);
+  const delivery = playable.includes(story) ? story : playable[0];
+  const videoCandidates = directVideoCandidates(delivery);
+  if (!delivery || !id) throw new FacebookUnavailable("Requested Reel video unavailable");
 
-  if (videoId) {
-    for (const block of jsonBlocks) {
-      const data = findFirstByKey(block.parsed, 'result')?.data;
-      if (hasWatchKeys(data) && blockMentionsId(data, videoId)) return data;
-    }
+  // In the newer page layout creation_story holds the file, while a second
+  // attachment with the same media ID supplies the actor, caption and date.
+  const ownerIds = new Set(playable.map(n => n.owner?.id ?? n.video_owner?.id)
+    .filter(value => value != null).map(String));
+  if (!story && ownerIds.size > 1) throw new FacebookUnavailable("Conflicting Reel uploaders");
+  const contexts = objects.filter(node => Array.isArray(node.attachments) &&
+    node.attachments.some(item => String(item?.media?.id) === id) &&
+    ownerHasName(node.actors?.[0]) &&
+    (!ownerIds.size || ownerIds.has(String(node.actors[0].id))));
+  const caption = node => node.message?.text || node.message_preferred_body?.text;
+  const actors = new Set(contexts.map(c => String(c.actors[0].id ?? c.actors[0].name)));
+  const captions = new Set(contexts.map(caption).filter(Boolean));
+  const context = actors.size === 1 && captions.size <= 1
+    ? contexts.find(caption) || contexts[0] : null;
+  const renderer = playable.find(n => n.comment_rendering_instance || n.feedback?.comment_rendering_instance);
+  if (videoId && !story && !renderer && !context) {
+    throw new FacebookUnavailable("Requested Reel not present on page");
   }
-  for (const block of jsonBlocks) {
-    if (!hasKeys(block.parsed, 'comment_rendering_instance', 'video_view_count_renderer')) continue;
-    const data = findFirstByKey(block.parsed, 'result')?.data;
-    if (data) return data;
-  }
-  return null;
-};
-
-const watchOwnerInNode = (node) => {
-  const keys = ['video_owner', 'owner', 'owning_profile', 'owner_as_page'];
-  for (const key of keys) {
-    if (ownerHasName(node?.[key])) return node[key];
-    if (ownerHasName(node?.[key]?.owner_as_page)) return node[key].owner_as_page;
-  }
-  for (const key of keys) {
-    for (const owner of findAllByKey(node, key)) {
-      if (ownerHasName(owner)) return owner;
-      if (ownerHasName(owner?.owner_as_page)) return owner.owner_as_page;
-    }
-  }
-  for (const actors of findAllByKey(node, 'actors')) {
-    if (!Array.isArray(actors)) continue;
-    for (const actor of actors) {
-      if (ownerHasName(actor)) return actor;
-    }
-  }
-  return null;
-};
-
-const watchOwner = (jsonBlocks, contentNode, videoId) => {
-  const direct = watchOwnerInNode(contentNode);
-  if (direct) return direct;
-  if (videoId) {
-    for (const block of jsonBlocks) {
-      if (!blockMentionsId(block.parsed, videoId)) continue;
-      const owner = watchOwnerInNode(block.parsed);
-      if (owner) return owner;
-    }
-  }
-  for (const block of jsonBlocks) {
-    if (!hasKeys(block.parsed, 'is_additional_profile_plus')) continue;
-    const owner = findFirstByKey(block.parsed, 'owner');
-    if (ownerHasName(owner)) return owner;
-  }
-  for (const block of jsonBlocks) {
-    const owner = findFirstByKey(block.parsed, 'owner');
-    if (ownerHasName(owner)) return owner;
-  }
-  return null;
-};
+  const nodes = [story, renderer, context, ...targets].filter(Boolean);
+  // Only legacy callers without a requested ID can use standalone metadata.
+  if (!videoId) nodes.push(...objects);
+  const owner = nodes.map(n => n === context ? n.actors[0] : ownerFromNode(n)).find(Boolean);
+  const linked = objects.find(n => [n.video_id, n.videoId, n.videoID].some(v => String(v) === id) && caption(n));
+  const isIg = owner?.__typename?.startsWith("InstagramUser");
+  const url = nodes.map(n => n.short_form_video_context?.shareable_url)
+    .find(link => link && (!videoId || targetVideoId(link) === id));
+  return {
+    authorName: isIg && owner.username ? "📷 @" + owner.username : owner?.name || null,
+    text: nodes.map(caption).find(Boolean) || (linked && caption(linked)) || "",
+    postUrl: url || null,
+    postDate: nodes.map(videoDate).find(Boolean) || null,
+    videoCandidates,
+    thumbnail: nodes.map(directThumbnail).find(Boolean) || null,
+    ...reelCounts(objects, id, isIg),
+  };
+}
 
 function parseWatchContent(jsonBlocks, videoId, meta = {}) {
-  const contentData = watchContentNode(jsonBlocks, videoId);
-  if (!contentData) {
-    // FB sometimes serves the generic /watch feed instead of the requested
-    // video. Distinct message so callers can tell "no data" from "broken parse".
-    if (/^https?:\/\/[^/]+\/watch\/?$/.test(meta.canonicalUrl || '')) {
-      throw new Error('Facebook served the generic watch feed, not this video');
-    }
-    throw new Error('Invalid watch link (cn)');
-  }
+  const objects = jsonBlocks.flatMap(b => collectObjects(b.parsed));
+  const data = objects.map(node => node.result?.data).filter(Boolean);
+  const results = data.filter(n => hasKeys(n.feedback || n, "comment_rendering_instance", "video_view_count_renderer"));
+  const matches = node => videoId && String(node.id) === String(videoId);
+  const exact = results.find(matches);
+  const generic = /^https?:\/\/[^/]+\/watch\/?$/.test(meta.canonicalUrl || "");
+  if (!exact && generic) throw new FacebookUnavailable("Facebook served the generic watch feed, not this video");
+  const content = exact || results.find(n => !n.id && matches(n.video || {})) ||
+    (results.length === 1 && (!videoId || (!results[0].id && !results[0].video?.id)) ? results[0] : null);
+  if (!content) throw new FacebookUnavailable("Requested Watch video unavailable");
 
-  let videoCandidates = videoCandidatesInNode(contentData);
-  if (videoCandidates.length === 0 && videoId) {
-    for (const block of jsonBlocks) {
-      if (!blockMentionsId(block.parsed, videoId)) continue;
-      videoCandidates = videoCandidatesInNode(block.parsed);
-      if (videoCandidates.length > 0) break;
+  const targets = objects.filter(matches);
+  const nodes = [content, ...targets];
+  // Older viewer pages split delivery and time into ID-less result.data
+  // attachments. Only consider those direct paths, never a related feed item.
+  for (const result of data) {
+    if ((result.id && !matches(result)) || (result.video?.id && !matches(result.video))) continue;
+    for (const list of [result.attachments, result.video?.story?.attachments]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (item?.media && !item.media.id) nodes.push(item.media);
+      }
     }
   }
-  if (videoCandidates.length === 0) {
-    for (const block of jsonBlocks) {
-      videoCandidates = videoCandidatesInNode(block.parsed);
-      if (videoCandidates.length > 0) break;
-    }
-  }
-
-  const owner = watchOwner(jsonBlocks, contentData, videoId);
-  const reactionCount = contentData.feedback?.reaction_count?.count;
-  const totalComments = contentData.feedback?.total_comment_count;
-
+  const media = nodes.find(n => directVideoCandidates(n).length);
+  if (!media) throw new FacebookUnavailable("Requested Watch media unavailable");
+  const standalone = jsonBlocks.find(b => b.parsed?.creation_time && !b.parsed.id);
+  const feedback = content.feedback;
   return {
-    authorName: owner?.name || null,
-    text: contentData.title?.text || '',
-    videoCandidates,
-    thumbnail: thumbnailInNode(contentData),
-    postDate: findCreationTime(jsonBlocks),
-    likes: reactionCount != null ? humanFormat(reactionCount) : null,
-    comments: totalComments != null ? humanFormat(totalComments) : null,
-    shares: null,
+    authorName: nodes.map(ownerFromNode).find(Boolean)?.name || null,
+    text: content.title?.text || "",
+    videoCandidates: directVideoCandidates(media),
+    thumbnail: nodes.map(directThumbnail).find(Boolean) || null,
+    postDate: nodes.map(videoDate).find(Boolean) || videoDate(standalone?.parsed),
+    likes: humanFormat(feedback?.reaction_count?.count),
+    comments: humanFormat(feedback?.total_comment_count),
+    shares: humanFormat(feedback?.share_count?.count ?? feedback?.share_count_reduced),
   };
 }
 
-/// 24h stories: data.bucket.unified_stories_with_notes.edges[0].node.
-/// facebed-rusty: parsers/stories.rs.
-function parseStoriesContent(jsonBlocks) {
+function parseStoriesContent(jsonBlocks, rawUrl) {
+  const path = facebookPageUrl(rawUrl)?.pathname;
+  const requested = path?.match(/^\/stories\/(\d+)\/([^/]+)\/?$/);
   for (const block of jsonBlocks) {
-    for (const usn of findAllByKey(block.parsed, 'unified_stories_with_notes')) {
-      const node = usn?.edges?.[0]?.node;
-      if (!node?.attachments) continue;
-
-      const bucket =
-        collectObjects(block.parsed).find((obj) => obj.unified_stories_with_notes === usn) || {};
-      const owner = bucket.owner || {};
-      const media = node.attachments?.[0]?.media;
-      if (!media) continue;
-
-      const videoCandidates = videoCandidatesInNode(media);
-      const preview = media.preferred_thumbnail?.image?.uri || media.image?.uri || null;
-
-      return {
-        authorName: owner.name || null,
-        text: '',
-        postUrl: node.story_card_info?.permalink_info?.uri || null,
-        postDate: node.creation_time != null ? parseInt(node.creation_time, 10) : null,
-        imageLinks: videoCandidates.length === 0 && preview ? [preview] : [],
-        videoCandidates,
-        thumbnail: videoCandidates.length > 0 ? preview : null,
-      };
+    for (const bucket of collectObjects(block.parsed)) {
+      const edges = bucket.unified_stories_with_notes?.edges;
+      if (!Array.isArray(edges)) continue;
+      if (requested && bucket.owner?.id != null && String(bucket.owner.id) !== requested[1]) continue;
+      for (const edge of edges) {
+        const node = edge?.node;
+        const media = node?.attachments?.[0]?.media;
+        if (!media) continue;
+        const permalink = node.story_card_info?.permalink_info?.uri;
+        if (requested) {
+          const linkedPath = facebookPageUrl(permalink)?.pathname.replace(/\/$/, "");
+          const idMatch = String(bucket.owner?.id) === requested[1] &&
+            [node.id, media.id].some(id => String(id) === requested[2]);
+          if (!idMatch && linkedPath !== path.replace(/\/$/, "")) continue;
+        }
+        const videoCandidates = directVideoCandidates(media);
+        const preview = directThumbnail(media);
+        if (!videoCandidates.length && !preview) continue;
+        return {
+          authorName: bucket.owner?.name || null,
+          text: "",
+          postUrl: permalink || null,
+          postDate: Number(node.creation_time) || null,
+          imageLinks: videoCandidates.length ? [] : [preview],
+          videoCandidates,
+          thumbnail: videoCandidates.length ? preview || null : null,
+        };
+      }
     }
   }
-  throw new Error('Story unavailable (expired or restricted)');
+  throw new FacebookUnavailable("Story unavailable (expired or restricted)");
 }
 
-/// Image posted inside a comment (photo.php?...&type=3). Caption and image live
-/// under attached_comment / currMedia, not the normal photo keys.
-/// facebed-rusty: parsers/photocom.rs.
-function parsePhotocomContent(jsonBlocks) {
-  const contentBlock = jsonBlocks.find(
-    (b) => hasKeys(b.parsed, 'attached_comment') && !hasKeys(b.parsed, 'unified_reactors')
-  );
-  const data = contentBlock ? findFirstByKey(contentBlock.parsed, 'result')?.data : null;
-  if (!data) throw new Error('Cannot process photocom (cn)');
-
-  const mediaBlock = jsonBlocks.find((b) =>
-    hasKeys(b.parsed, 'attached_comment', 'unified_reactors')
-  );
-  const currMedia = mediaBlock ? findFirstByKey(mediaBlock.parsed, 'currMedia') : null;
-  const image = currMedia?.image?.uri;
-  if (!image) throw new Error('Cannot process photocom (iau)');
-
-  const reactions = mediaBlock
-    ? findFirstByKey(mediaBlock.parsed, 'unified_reactors')?.count
-    : null;
-
-  return {
-    authorName: `${data.owner?.name || ''} (💬)`,
-    text: data.attached_comment?.preferred_body?.text || '',
-    postUrl: currMedia?.attached_comment?.feedback?.url || null,
-    postDate: data.created_time != null ? parseInt(data.created_time, 10) : null,
-    imageLinks: [image],
-    likes: reactions != null ? humanFormat(reactions) : null,
-  };
+function usablePhoto(uri, targeted = false) {
+  if (!uri || typeof uri !== "string") return false;
+  try {
+    const { protocol, hostname, pathname } = new URL(uri);
+    if (!/^https?:$/.test(protocol) || hostname.startsWith("static.") || pathname.includes("/rsrc.php/")) return false;
+    return targeted || !/\/(?:t39\.30808-1|t1\.30497-1|t39\.1997-6)\//.test(pathname);
+  } catch {
+    return false;
+  }
 }
 
-/// /photo/ and /photo.php pages have no content.story — the caption lives in
-/// message_preferred_body / container_story and the image in prefetch_uris_v2.
-/// facebed-rusty: parsers/single_photo.rs.
-function parseSinglePhotoContent(jsonBlocks) {
-  const contentBlock = jsonBlocks.find((b) =>
-    hasKeys(b.parsed, 'message_preferred_body', 'container_story')
-  );
-  const data = contentBlock ? findFirstByKey(contentBlock.parsed, 'data') : null;
-  if (!data) throw new Error('Cannot process single photo (cn)');
+function prefetchedPhoto(parsed, targeted = false) {
+  for (const list of findAllByKey(parsed, "prefetch_uris_v2")) {
+    if (!Array.isArray(list)) continue;
+    const photo = list.find(item => usablePhoto(item?.uri, targeted));
+    if (photo) return photo.uri;
+  }
+}
 
-  const text =
-    [data.message_preferred_body?.text, data.container_story?.message?.text, data.message?.text]
-      .filter((t) => typeof t === 'string' && t.trim())
-      .sort((a, b) => b.length - a.length)[0] || '';
+const numericId = value => /^\d+$/.test(String(value)) ? String(value) : null;
 
-  const imageBlock = jsonBlocks.find((b) => hasKeys(b.parsed, 'prefetch_uris_v2'));
-  const image = imageBlock
-    ? findFirstByKey(imageBlock.parsed, 'prefetch_uris_v2')?.[0]?.uri
-    : null;
-  if (!image) throw new Error('Cannot process single photo (img)');
+function photoImage(blocks, targetId) {
+  const matches = [];
+  const unknown = [];
+  const fallback = [];
+  for (const { parsed } of blocks) {
+    const media = findAllByKey(parsed, "currMedia").filter(Boolean);
+    const exact = media.filter(m => targetId && String(m.id) === targetId);
+    if (exact.length) matches.push({ parsed, media: exact });
+    const unbound = media.filter(m => !targetId || !numericId(m.id));
+    unknown.push(...unbound);
+    if (!media.length || unbound.length) fallback.push(parsed);
+  }
+  const imageOf = media => [media.image, media.viewer_image, media.photo_image]
+    .find(image => usablePhoto(image?.uri, true))?.uri;
+  // A profile picture is legitimate when it belongs to the requested photo.
+  for (const { media } of matches) {
+    for (const item of media) {
+      const uri = imageOf(item);
+      if (uri) return uri;
+    }
+  }
+  for (const { parsed } of matches) {
+    const uri = prefetchedPhoto(parsed, true);
+    if (uri) return uri;
+  }
+  for (const item of unknown) {
+    const uri = imageOf(item);
+    if (uri) return uri;
+  }
+  for (const parsed of fallback) {
+    const uri = prefetchedPhoto(parsed);
+    if (uri) return uri;
+  }
+}
 
-  const interactionBlock = jsonBlocks.find((b) =>
-    hasKeys(b.parsed, 'comet_ufi_summary_and_actions_renderer')
-  );
-  const counts = interactionBlock
-    ? getInteractionCounts(interactionBlock.parsed)
-    : { likes: null, comments: null, shares: null };
+function photoFeedbackIds(data) {
+  const ids = [];
+  for (let node = data; node; node = node.container_story) {
+    ids.push(node.id, node.photo_id, node.post_id, node.story_fbid);
+    const storyId = b64DecodeAscii(node.creation_story?.id || "");
+    if (storyId?.startsWith("S:_I")) ids.push(numericId(storyId.split(":").at(-1)));
+  }
+  return ids;
+}
 
+function parseSinglePhotoContent(jsonBlocks, photoId) {
+  const dataNodes = jsonBlocks.flatMap(b => findAllByKey(b.parsed, "data"))
+    .filter(d => d && typeof d === "object" && ("message_preferred_body" in d || d.container_story));
+  const requested = numericId(photoId);
+  const data = dataNodes.find(d => requested && numericId(d.id ?? d.photo_id) === requested) ||
+    dataNodes.find(d => !requested || !numericId(d.id ?? d.photo_id)) || {};
+  const targetId = requested || numericId(data.id ?? data.photo_id);
+  const image = photoImage(jsonBlocks, targetId);
+  if (!image) throw new FacebookUnavailable("Requested Facebook photo unavailable");
+
+  const text = [data.message_preferred_body?.text, data.container_story?.message?.text, data.message?.text]
+    .filter(t => typeof t === "string" && t.trim())
+    .sort((a, b) => b.length - a.length)[0] || "";
   return {
     authorName: data.owner?.name || null,
     text: text.trim(),
-    postDate: data.created_time != null ? parseInt(data.created_time, 10) : null,
+    postDate: Number(data.created_time) || null,
     imageLinks: [image],
-    likes: counts.likes,
-    comments: counts.comments,
-    shares: counts.shares,
+    ...getInteractionCounts(jsonBlocks.map(b => b.parsed), targetId, ...photoFeedbackIds(data)),
+  };
+}
+
+// Facebook uses type=3 for both comment images and plain album photos.
+function parsePhotocomContent(jsonBlocks, photoId) {
+  const data = jsonBlocks.flatMap(b => findAllByKey(b.parsed, "result"))
+    .map(result => result?.data).find(node => node?.attached_comment);
+  if (!data) return parseSinglePhotoContent(jsonBlocks, photoId);
+
+  const media = jsonBlocks.flatMap(b => findAllByKey(b.parsed, "currMedia")
+    .filter(m => m?.attached_comment && usablePhoto(m.image?.uri, true))
+    .map(m => ({ media: m, block: b.parsed })));
+  const match = media.find(m => photoId && String(m.media.id) === String(photoId)) ||
+    media.find(m => !photoId || !numericId(m.media.id));
+  if (!match) throw new FacebookUnavailable("Requested comment photo unavailable");
+  const feedback = match.media.attached_comment.feedback;
+  const reactions = feedback?.unified_reactors?.count ?? findFirstByKey(match.block, "unified_reactors")?.count;
+  return {
+    authorName: (data.owner?.name || "") + " (💬)",
+    text: data.attached_comment.preferred_body?.text || "",
+    postUrl: feedback?.url || null,
+    postDate: Number(data.created_time) || null,
+    imageLinks: [match.media.image.uri],
+    likes: humanFormat(reactions),
   };
 }
 
@@ -1138,10 +998,7 @@ const commentCandidateNodes = (parsed) => {
 
 const commentNodeMatches = (node, commentId) => {
   if (node.legacy_fbid != null && String(node.legacy_fbid) === commentId) return true;
-  const needle = `comment_id=${commentId}`;
-  if (findAllByKey(node, 'url').some((u) => typeof u === 'string' && u.includes(needle))) {
-    return true;
-  }
+  if (findAllByKey(node, "url").some(u => commentIdIn(u) === commentId)) return true;
   if (typeof node.id === 'string') {
     const decoded = b64DecodeAscii(node.id);
     if (decoded?.startsWith('comment:') && decoded.endsWith(`_${commentId}`)) return true;
@@ -1164,7 +1021,7 @@ function parseCommentContent(jsonBlocks, commentId) {
   const videoCandidates = videoCandidatesInNode(node);
   const permalink =
     findAllByKey(node, 'url').find(
-      (u) => typeof u === 'string' && u.startsWith('https://') && u.includes('comment_id=')
+      u => commentIdIn(u) === commentId && facebookPageUrl(u)
     ) || null;
   const reactions = node.reactors?.count ?? findFirstByKey(node, 'unified_reactors')?.count;
 
@@ -1180,6 +1037,8 @@ function parseCommentContent(jsonBlocks, commentId) {
   };
 }
 
+const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
+
 const getBaseHeaders = () => ({
   Accept:
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
@@ -1191,8 +1050,8 @@ const getBaseHeaders = () => ({
   Pragma: "no-cache",
   "priority": "u=0, i",
   "Sec-Ch-Prefers-Color-Scheme": "dark",
-  "sec-ch-ua": "\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\"",
-  "sec-ch-ua-full-version-list": "\"Chromium\";v=\"134.0.6998.136\", \"Not:A-Brand\";v=\"24.0.0.0\", \"Google Chrome\";v=\"134.0.6998.136\"",
+  "sec-ch-ua": '"Chromium";v="150", "Not:A-Brand";v="24", "Google Chrome";v="150"',
+  "sec-ch-ua-full-version-list": '"Chromium";v="150.0.0.0", "Not:A-Brand";v="24.0.0.0", "Google Chrome";v="150.0.0.0"',
   "sec-ch-ua-mobile": "?0",
   "sec-ch-ua-model": "\"\"",
   "sec-ch-ua-platform": "\"Windows\"",
@@ -1202,7 +1061,7 @@ const getBaseHeaders = () => ({
   "sec-fetch-site": "none",
   "sec-fetch-user": "?1",
   "upgrade-insecure-requests": "1",
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+  "User-Agent": USER_AGENT,
   "Viewport-Width": "2019",
 });
 
@@ -1210,11 +1069,10 @@ const createSession = () => {
   return axios.create({
     timeout: REQUEST_TIMEOUT,
     headers: getBaseHeaders(),
-    validateStatus: (status) => status < 500,
+    maxRedirects: 0,
+    validateStatus: () => true,
   });
 };
-
-let session = createSession();
 
 const validateCookies = () => {
   const cookies = process.env.FB_COOKIES;
@@ -1225,37 +1083,56 @@ const validateCookies = () => {
   return true;
 };
 
-const getDirectUrl = async (url) => {
-  try {
-    if (/m\.facebook/.test(url)) {
-      url = url.replace("m.facebook", "www.facebook");
-    }
+function normalizeRequest(rawUrl, base) {
+  const page = facebookPageUrl(rawUrl, base);
+  if (!page || !rawUrl) throw new FacebookUnavailable("Invalid Facebook redirect");
+  if (/^\/(?:login|checkpoint|recover|consent)(?:[./]|$)/.test(page.pathname)) {
+    throw new FacebookUnavailable("Facebook requires login or account verification");
+  }
+  const cleaned = extractShareUrl(page.href) || cleanFacebookUrl(page.href);
+  const url = facebookPageUrl(cleaned);
+  if (!url || !isFacebookUrl(url.href)) throw new FacebookUnavailable("Unsupported Facebook link");
+  const target = new URL(classifyFacebookUrl(url.href).url);
+  target.searchParams.sort();
+  return target.href;
+}
 
-    const response = await session.get(url, {
-      headers: getBaseHeaders(),
-    });
+function checkAvailable(html, meta) {
+  const canonical = facebookPageUrl(meta.canonicalUrl, "https://www.facebook.com");
+  const loginPage = /^\/(?:login|checkpoint)(?:[./]|$)/i.test(canonical?.pathname || "");
+  const refresh = /<meta\b(?=[^>]*http-equiv=["']refresh["'])[^>]*content=["'][^"']*url\s*=\s*(?:https?:\/\/[^/]+)?\/(?:login|checkpoint)\b/i;
+  const loginForm = /login_data|useCometLogInFormQuery/.test(html);
+  const hasContent = /"i18n_reaction_count"|"comet_ufi_summary_and_actions_renderer"|"unified_reactors"|"currMedia"|"unified_stories_with_notes"/.test(html);
+  if (loginPage || refresh.test(html) || (loginForm && !hasContent)) {
+    throw new FacebookUnavailable("Facebook requires login or account verification");
+  }
+}
 
-    let finalUrl = response.request?.res?.responseUrl || response.config.url;
-
-    if (finalUrl.includes("login")) {
-      const nextMatch = finalUrl.match(/next=(.+)/);
-      if (nextMatch) {
-        finalUrl = decodeURIComponent(nextMatch[1]);
-        if (finalUrl.includes("login")) {
-          console.warn("[Facebook] Cookies may be expired - login redirect detected");
-          return null;
-        }
-      } else {
-        return null;
+async function loadPage(session, url) {
+  // Read every redirect explicitly. The next URL is validated and shares the
+  // same cache entry as a direct link, including while that link is in flight.
+  const response = await session.get(url);
+  if (response.status >= 300 && response.status < 400) {
+    return { redirect: normalizeRequest(response.headers?.location, url) };
+  }
+  if (response.status >= 400 || typeof response.data !== "string" || !response.data.trim()) {
+    throw new FacebookUnavailable("Facebook page unavailable (" + response.status + ")");
+  }
+  const html = response.data;
+  const info = extractMobilePostInfo(html);
+  checkAvailable(html, info.meta);
+  if (new URL(url).pathname.startsWith("/share/")) {
+    for (const candidate of [info.meta.canonicalUrl, info.meta.ogUrl]) {
+      if (!candidate) continue;
+      const target = facebookPageUrl(candidate, url);
+      if (target && isFacebookUrl(target.href) && !target.pathname.startsWith("/share/")) {
+        return { redirect: normalizeRequest(target.href) };
       }
     }
-
-    return finalUrl;
-  } catch (error) {
-    console.error("[Facebook] Error resolving URL:", error.message);
-    return null;
+    throw new FacebookUnavailable("Facebook share link did not resolve to a post");
   }
-};
+  return parsePage(session, url, html, info);
+}
 
 const parseEscapedString = (str) => {
   try {
@@ -1354,13 +1231,10 @@ const extractImagesFromJson = (postJson) => {
       }
     }
     
-    const prefetchUris = findFirstByKey(postJson, 'prefetch_uris_v2');
-    if (prefetchUris && Array.isArray(prefetchUris) && prefetchUris.length > 0) {
-      if (prefetchUris[0].uri && !images.includes(prefetchUris[0].uri)) {
-        images.push(prefetchUris[0].uri);
-      }
+    if (!images.length) {
+      const prefetch = prefetchedPhoto(postJson);
+      if (prefetch) images.push(prefetch);
     }
-    
   } catch (e) {
     console.error('[Facebook] Error extracting images from JSON:', e.message);
   }
@@ -1389,7 +1263,7 @@ const VIDEO_BLOCK_MARKERS = [
   'comet_ufi_summary_and_actions_renderer',
 ];
 
-const parseMediaFromJsonBlocks = (html) => {
+const parseMediaFromJsonBlocks = (html, blocks = getJsonBlocks(html)) => {
   const result = { images: [], videos: [] };
 
   // Video entries are candidate lists (best quality first), not bare URLs.
@@ -1404,8 +1278,6 @@ const parseMediaFromJsonBlocks = (html) => {
   };
 
   try {
-    const blocks = getJsonBlocks(html, true);
-
     for (const block of blocks) {
       if (block.json.includes('i18n_reaction_count') ||
           block.json.includes('comet_ufi_summary_and_actions_renderer')) {
@@ -1427,13 +1299,6 @@ const parseMediaFromJsonBlocks = (html) => {
       }
     }
 
-    if (result.videos.length === 0) {
-      for (const block of getJsonBlocks(html, false)) {
-        if (VIDEO_BLOCK_MARKERS.some((marker) => block.json.includes(marker))) {
-          pushVideos(block.parsed);
-        }
-      }
-    }
   } catch (e) {
     console.log('[Facebook] Error parsing media from JSON blocks:', e.message);
   }
@@ -1537,7 +1402,7 @@ const parseVideoUrl = (html) => {
   return null;
 };
 
-const fetchPhotoUrl = async (url) => {
+const fetchPhotoUrl = async (url, session) => {
   try {
     const response = await session.get(url);
     const match = response.data.match(/"image":{"uri":"(([^\\"]|\\.)*)"/);
@@ -1551,7 +1416,7 @@ const fetchPhotoUrl = async (url) => {
   }
 };
 
-const parseAttachments = async (html) => {
+const parseAttachments = async (html, blocks, session) => {
   const attachments = [];
   const urlPattern =
     /^https?:\/\/(www\.)?[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_+.~#?&\/=]*)/;
@@ -1559,7 +1424,7 @@ const parseAttachments = async (html) => {
   // Entries are either a URL string (images) or a candidate list (videos).
   const firstUrl = (entry) => (Array.isArray(entry) ? entry[0] : entry);
 
-  const jsonMedia = parseMediaFromJsonBlocks(html);
+  const jsonMedia = parseMediaFromJsonBlocks(html, blocks);
 
   if (jsonMedia.videos.length > 0) {
     for (const videoEntry of jsonMedia.videos) {
@@ -1633,7 +1498,7 @@ const parseAttachments = async (html) => {
   if (photoIds.length > 0 && postId) {
     const photoPromises = photoIds.map((fbid) => {
       const photoUrl = `https://www.facebook.com/photo/?fbid=${fbid}&set=pcb.${postId}`;
-      return fetchPhotoUrl(photoUrl);
+      return fetchPhotoUrl(photoUrl, session);
     });
 
     const photoUrls = await Promise.all(photoPromises);
@@ -1656,38 +1521,33 @@ const parseAttachments = async (html) => {
   return attachments.filter((url) => url !== null);
 };
 
+function checkMediaUrl({ protocol, hostname, port }) {
+  if (!/^https?:$/.test(protocol) || port ||
+      !/(^|\.)(?:facebook\.com|fbcdn\.net|fbsbx\.com|cdninstagram\.com)$/i.test(hostname)) {
+    throw new Error("Invalid Facebook media destination");
+  }
+}
+
 const downloadOne = async (url) => {
   try {
-    const imageMatch = url.match(/\.(png|webp|jpg|jpeg|gif)/i);
-    const videoMatch = url.match(/\.(mp4|mov|webm)/i);
-    let extension = imageMatch?.[1] || videoMatch?.[1];
-    
-    if (!extension && url.includes('fbcdn.net') && (url.includes('/v/') || url.includes('/o1/v/'))) {
-      extension = 'mp4';
-    }
-    
-    if (!extension) {
-      extension = 'jpg';
-    }
-
+    const parsed = new URL(url);
+    checkMediaUrl(parsed);
+    const extension = parsed.pathname.match(/\.(png|webp|jpe?g|gif|mp4|mov|webm)\b/i)?.[1] ||
+      (parsed.pathname.includes("/v/") ? "mp4" : "jpg");
     const response = await axios.get(url, {
       responseType: "arraybuffer",
       timeout: REQUEST_TIMEOUT,
-      headers: {
-        "User-Agent": getBaseHeaders()["User-Agent"],
-      },
+      maxContentLength: MAX_FILE_SIZE,
+      beforeRedirect: checkMediaUrl,
+      headers: { "User-Agent": USER_AGENT },
     });
-
-    const buffer = Buffer.from(response.data);
-    const size = buffer.length;
-
-    if (size > MAX_FILE_SIZE) {
-      console.warn(`[Facebook] File too large (${(size / 1024 / 1024).toFixed(2)}MB), skipping`);
-      return { buffer: null, extension, size, tooLarge: true };
-    }
-
-    return { buffer, extension, size, tooLarge: false };
+    const buffer = Buffer.isBuffer(response.data) ? response.data : Buffer.from(response.data);
+    if (buffer.length > MAX_FILE_SIZE) return { tooLarge: true };
+    return { buffer, extension, tooLarge: false };
   } catch (error) {
+    // Axios stops reading as soon as the byte limit is crossed. Preserve the
+    // same lower-quality retry and skipped-file count as a completed download.
+    if (error.message.includes("maxContentLength size")) return { tooLarge: true };
     console.error("[Facebook] Error downloading media:", error.message);
     return null;
   }
@@ -1695,8 +1555,6 @@ const downloadOne = async (url) => {
 
 /// Try quality candidates in order; first one under MAX_FILE_SIZE wins.
 /// Accepts a bare URL (images) or an ordered candidate list (videos).
-/// ponytail: no HEAD pre-check — FB usually omits Content-Length, so the probe
-/// costs a round-trip and answers "unknown". Add one if download volume hurts.
 const downloadMedia = async (candidates) => {
   const urls = (Array.isArray(candidates) ? candidates : [candidates]).filter(Boolean);
   let oversized = null;
@@ -1727,279 +1585,161 @@ const escapeMarkdown = (text) => {
   return escaped;
 };
 
-const scrapePost = async (url) => {
-  const result = {
-    files: [],
-    message: "",
-    error: null,
-    skippedLargeFiles: 0,
-    postInfo: null,
-    authorName: null,
-    postDate: null,
-    likes: null,
-    comments: null,
-    shares: null,
-    groupName: null,
-    isReel: false,
-  };
-
-  const addMediaDownloads = async (mediaEntries) => {
-    const seen = new Set();
-    const entries = [];
-    for (const entry of mediaEntries) {
-      const urls = (Array.isArray(entry) ? entry : [entry]).filter(Boolean);
-      if (urls.length === 0 || seen.has(urls[0])) continue;
-      seen.add(urls[0]);
-      entries.push(urls);
-    }
-    if (entries.length === 0) return;
-
-    const downloads = await Promise.all(entries.map((entry) => downloadMedia(entry)));
-    for (const download of downloads) {
-      if (!download) continue;
-      if (download.tooLarge) {
-        result.skippedLargeFiles++;
-        continue;
-      }
-      if (download.buffer) {
-        result.files.push({
-          buffer: download.buffer,
-          extension: download.extension,
-        });
+function parseTarget(routed, blocks, info) {
+  const { url, kind } = routed;
+  const parsed = new URL(url);
+  const photoId = parsed.searchParams.get("fbid");
+  switch (kind) {
+    case "reel": return parseReelContent(blocks, targetVideoId(url));
+    case "watch": return parseWatchContent(blocks, targetVideoId(url), info.meta);
+    case "stories": return parseStoriesContent(blocks, url);
+    case "photo": return parseSinglePhotoContent(blocks, photoId);
+    case "photocom": return parsePhotocomContent(blocks, photoId);
+    case "comment": {
+      const comment = parseCommentContent(blocks, commentIdIn(url));
+      if (comment) return comment;
+      // Deep replies aren't always server-rendered. Dispatch the parent as its
+      // own URL type (including Reels and photos), reusing the page if possible.
+      parsed.searchParams.delete("comment_id");
+      parsed.searchParams.delete("reply_comment_id");
+      const parent = classifyFacebookUrl(parsed.href);
+      try {
+        return parseTarget(parent, blocks, info);
+      } catch {
+        return { redirect: normalizeRequest(parent.url) };
       }
     }
-  };
-
-  const setMessage = (text, sourceUrl, allowMarkdown = false) => {
-    if (!text) return;
-    let message = allowMarkdown ? text.trim() : escapeMarkdown(text.trim());
-    if (message.length > 727) {
-      message = message.substring(0, 727) + "... [View more](" + sourceUrl + ")";
+    default: {
+      const postId = extractPostId(url);
+      const canonical = canonicalPagePostId(info.meta);
+      const root = getRootNode(getPostJson(blocks, postId, canonical));
+      const story = root.content?.story;
+      if (!story) throw new Error("Missing Facebook story");
+      return {
+        ...extractAuthorAndText(root),
+        ...getInteractionCounts(root, postId, canonical, story.post_id),
+        postDate: extractPostDate(root),
+        groupName: getGroupNameFromJson(blocks) || info.groupName,
+        allowMarkdown: isGroupPostUrl(url),
+      };
     }
-    result.message = message;
-  };
-
-  if (!validateCookies()) {
-    result.error = "Facebook cookies not configured";
-    return result;
   }
+}
 
+async function parsePage(session, url, html, info) {
+  const routed = classifyFacebookUrl(url);
+  const blocks = getJsonBlocks(html);
+  let post;
   try {
-    session = createSession();
-
-    const requestUrl = extractShareUrl(url) || url;
-    const directUrl = await getDirectUrl(requestUrl);
-    if (!directUrl) {
-      result.error = "Could not resolve Facebook URL (cookies may be expired)";
-      return result;
-    }
-
-    const cleanedUrl = cleanFacebookUrl(directUrl);
-
-    const routed = classifyFacebookUrl(cleanedUrl);
-    const normalizedUrl = routed.url;
-    const videoId = targetVideoId(normalizedUrl);
-    console.log(`[Facebook] Routed as ${routed.kind}: ${normalizedUrl}`);
-
-    const cacheBuster = (normalizedUrl.includes("?") ? "&" : "?") + "_cb=" + Date.now();
-    const response = await session.get(normalizedUrl + cacheBuster, {
-      headers: {
-        ...getBaseHeaders(),
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        Pragma: "no-cache",
-        Expires: "0",
-      },
-    });
-    const html = response.data;
-    const mobilePostInfo = extractMobilePostInfo(html);
-
-    result.postInfo = {
-      postType: mobilePostInfo.postType,
-      isVideo: mobilePostInfo.isVideo,
-      isPhoto: mobilePostInfo.isPhoto,
-      isGroupPost: mobilePostInfo.isGroupPost,
-      groupInfo: mobilePostInfo.groupInfo,
-      groupName: mobilePostInfo.groupName,
-      title: mobilePostInfo.title,
-      url: mobilePostInfo.url || normalizedUrl,
-    };
-
-    let structuredParsingSucceeded = false;
-
-    try {
-      const jsonBlocks = getJsonBlocks(html, true);
-      const unsortedJsonBlocks = getJsonBlocks(html, false);
-
-      // null when the comment isn't server-rendered (deep replies, stale ids) —
-      // we then fall through and embed the parent post instead.
-      const commentData =
-        routed.kind === "comment"
-          ? parseCommentContent(jsonBlocks, commentIdIn(normalizedUrl))
-          : null;
-
-      if (commentData) {
-        result.authorName = commentData.authorName;
-        result.postDate = commentData.postDate;
-        result.likes = commentData.likes;
-        result.isReel = commentData.videoCandidates.length > 0;
-        result.postInfo.url = commentData.postUrl || result.postInfo.url;
-
-        setMessage(commentData.text, result.postInfo.url || url);
-        await addMediaDownloads([
-          ...(commentData.videoCandidates.length > 0 ? [commentData.videoCandidates] : []),
-          ...commentData.imageLinks,
-        ]);
-        structuredParsingSucceeded = true;
-      } else if (routed.kind === "reel") {
-        const reelData = parseReelContent(unsortedJsonBlocks.length > 0 ? unsortedJsonBlocks : jsonBlocks);
-
-        result.authorName = reelData.authorName;
-        result.postDate = reelData.postDate;
-        result.likes = reelData.likes;
-        result.comments = reelData.comments;
-        result.shares = reelData.shares;
-        result.isReel = true;
-        result.postInfo.url = reelData.postUrl || result.postInfo.url;
-
-        setMessage(reelData.text, result.postInfo.url || url);
-        await addMediaDownloads(reelData.videoCandidates.length > 0 ? [reelData.videoCandidates] : []);
-        structuredParsingSucceeded = true;
-      } else if (routed.kind === "watch") {
-        const watchData = parseWatchContent(jsonBlocks, videoId, mobilePostInfo.meta);
-
-        result.authorName = watchData.authorName;
-        result.postDate = watchData.postDate;
-        result.likes = watchData.likes;
-        result.comments = watchData.comments;
-        result.shares = watchData.shares;
-        result.isReel = true;
-
-        setMessage(watchData.text, result.postInfo.url || url);
-        await addMediaDownloads(
-          watchData.videoCandidates.length > 0 ? [watchData.videoCandidates] : []
-        );
-        structuredParsingSucceeded = true;
-      } else if (routed.kind === "photocom") {
-        const photocom = parsePhotocomContent(jsonBlocks);
-
-        result.authorName = photocom.authorName;
-        result.postDate = photocom.postDate;
-        result.likes = photocom.likes;
-        result.postInfo.url = photocom.postUrl || result.postInfo.url;
-
-        setMessage(photocom.text, result.postInfo.url || url);
-        await addMediaDownloads(photocom.imageLinks);
-        structuredParsingSucceeded = true;
-      } else if (routed.kind === "photo") {
-        const photo = parseSinglePhotoContent(jsonBlocks);
-
-        result.authorName = photo.authorName;
-        result.postDate = photo.postDate;
-        result.likes = photo.likes;
-        result.comments = photo.comments;
-        result.shares = photo.shares;
-
-        setMessage(photo.text, result.postInfo.url || url);
-        await addMediaDownloads(photo.imageLinks);
-        structuredParsingSucceeded = true;
-      } else if (routed.kind === "stories") {
-        const storyData = parseStoriesContent(jsonBlocks);
-
-        result.authorName = storyData.authorName;
-        result.postDate = storyData.postDate;
-        result.isReel = storyData.videoCandidates.length > 0;
-        result.postInfo.url = storyData.postUrl || result.postInfo.url;
-
-        await addMediaDownloads([
-          ...(storyData.videoCandidates.length > 0 ? [storyData.videoCandidates] : []),
-          ...storyData.imageLinks,
-        ]);
-        structuredParsingSucceeded = true;
-      } else {
-        const postId = extractPostId(normalizedUrl);
-        const canonicalPostId = canonicalPagePostId(mobilePostInfo.meta);
-        const postJson = getPostJson(jsonBlocks, postId, canonicalPostId);
-        const rootNode = getRootNode(postJson);
-        const counts = getInteractionCounts(rootNode, postId);
-        const authorAndText = extractAuthorAndText(rootNode);
-        const postDate = extractPostDate(rootNode);
-        const groupName = getGroupNameFromJson(jsonBlocks) || mobilePostInfo.groupName;
-
-        result.authorName = authorAndText.authorName;
-        result.postDate = postDate;
-        result.likes = counts.likes;
-        result.comments = counts.comments;
-        result.shares = counts.shares;
-        result.groupName = groupName;
-        result.isReel = authorAndText.videoLinks.length > 0 && authorAndText.imageLinks.length === 0;
-        result.postInfo.url = authorAndText.postUrl || result.postInfo.url || normalizedUrl;
-
-        setMessage(authorAndText.text, result.postInfo.url || url, isGroupPostUrl(normalizedUrl));
-        await addMediaDownloads([...authorAndText.videoLinks, ...authorAndText.imageLinks]);
-        structuredParsingSucceeded = true;
-      }
-    } catch (structuredError) {
-      console.log("[Facebook] Structured parsing failed, falling back to regex:", structuredError.message);
-    }
-
-    if (!structuredParsingSucceeded) {
-      result.authorName = null;
-      result.postDate = null;
-      result.likes = null;
-      result.comments = null;
-      result.shares = null;
-      result.groupName = mobilePostInfo.groupName || null;
-      result.isReel = false;
-
-      const msgMatch = html.match(/"message":{"text":"(([^\\"]|\\.)*)"/);
-      if (msgMatch && msgMatch[1] && msgMatch[1] !== "Explore more in Video") {
-        setMessage(parseEscapedString(msgMatch[1]), result.postInfo?.url || url);
-      }
-
-      if (!result.message && mobilePostInfo.description) {
-        console.log("[Facebook] Using og:description as message fallback");
-        setMessage(mobilePostInfo.description, result.postInfo?.url || url);
-      }
-
-      const attachmentUrls = await parseAttachments(html);
-      if (attachmentUrls.length === 0 && mobilePostInfo.thumbnailUrl?.includes("fbcdn.net")) {
-        console.log("[Facebook] No media from parsing, using og:image thumbnail as fallback");
-        attachmentUrls.push(mobilePostInfo.thumbnailUrl);
-      }
-
-      await addMediaDownloads(attachmentUrls);
-    }
-
-    return result;
+    post = parseTarget(routed, blocks, info);
   } catch (error) {
-    console.error("[Facebook] Scrape error:", error.message);
-    result.error = error.message;
-    return result;
+    if (error instanceof FacebookUnavailable) throw error;
+    // Keep the legacy HTML fallback for older pages. A feed with a different
+    // story, or an empty hydration shell, is not evidence of this post.
+    const postId = extractPostId(url);
+    const conflicting = blocks.some(b =>
+      /"creation_story"|"unified_stories_with_notes"/.test(b.json) ||
+      findAllByKey(b.parsed, "post_id").some(id => String(id) !== postId));
+    const legacyMedia = /"photo_image"|"viewer_image"|photo_attachments_list|feedImage|"browser_native_(hd|sd)_url"|"progressive_url"/.test(html);
+    const matchingPreview = postId && canonicalPagePostId(info.meta) === postId &&
+      (info.meta.ogDescription || info.meta.ogImage);
+    if (conflicting || (!legacyMedia && !matchingPreview)) {
+      throw new FacebookUnavailable("Requested Facebook post unavailable");
+    }
+    const match = html.match(/"message":{"text":"(([^\\"]|\\.)*)"/);
+    const text = match?.[1] && match[1] !== "Explore more in Video"
+      ? parseEscapedString(match[1]) : info.description;
+    const media = await parseAttachments(html, blocks, session);
+    if (!media.length && usablePhoto(info.thumbnailUrl)) media.push(info.thumbnailUrl);
+    post = { text, imageLinks: media, groupName: info.groupName };
   }
-};
+  if (post.redirect) return post;
 
-const isFacebookUrl = (url) => {
-  const patterns = [
-    /https?:\/\/(www\.|m\.)?facebook\.com\/reel\/\d+/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/share\/p\/([a-zA-Z0-9]+)/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/share\/v\/([a-zA-Z0-9]+)/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/share\/r\/([a-zA-Z0-9]+)/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/share\/([a-zA-Z0-9]+)\/?$/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/share\/[a-zA-Z0-9]+\/?\?mibextid=/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/[^/]+\/posts\/(\d+|pfbid[a-zA-Z0-9]+)/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/watch\/?\?v=\d+/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/photo\/?\?fbid=\d+/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/photo\.php\?/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/[^\s]*[?&]comment_id=\d+/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/stories\/\d+\/[A-Za-z0-9=_-]+/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/permalink\.php\?story_fbid=/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/groups\/[^/]+\/permalink\/\d+/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/groups\/\d+\/?\?multi_permalinks=\d+/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/groups\/[^/]+\/posts\/(\d+|pfbid[a-zA-Z0-9]+)/,
-    /https?:\/\/(www\.|m\.)?facebook\.com\/[^/]+\/videos\/\d+/,
-  ];
+  const videos = post.videoLinks || (post.videoCandidates?.length ? [post.videoCandidates] : []);
+  const images = post.imageLinks || [];
+  const entries = new Map();
+  for (const entry of [...videos, ...images]) {
+    const first = Array.isArray(entry) ? entry[0] : entry;
+    if (first && !entries.has(first)) entries.set(first, entry);
+  }
+  const downloads = await Promise.all([...entries.values()].map(downloadMedia));
+  const files = downloads.filter(d => d?.buffer).map(({ buffer, extension }) => ({ buffer, extension }));
+  const skippedLargeFiles = downloads.filter(d => d?.tooLarge).length;
+  const postUrl = facebookPageUrl(post.postUrl)?.href || facebookPageUrl(info.url)?.href || url;
+  const text = post.text?.trim() || "";
+  let message = post.allowMarkdown ? text : escapeMarkdown(text);
+  if (message.length > 727) message = message.slice(0, 727) + "... [View more](" + postUrl + ")";
+  if (!files.length && !message && !skippedLargeFiles) throw new FacebookUnavailable("Facebook content unavailable");
 
-  return patterns.some((pattern) => pattern.test(url));
+  return {
+    files, message, skippedLargeFiles, error: null,
+    cacheable: downloads.every(Boolean),
+    postInfo: {
+      postType: info.postType,
+      isVideo: info.isVideo,
+      isPhoto: info.isPhoto,
+      isGroupPost: info.isGroupPost,
+      groupInfo: info.groupInfo,
+      groupName: info.groupName,
+      title: info.title,
+      url: postUrl,
+    },
+    authorName: post.authorName || null,
+    postDate: post.postDate ?? null,
+    likes: post.likes ?? null,
+    comments: post.comments ?? null,
+    shares: post.shares ?? null,
+    groupName: post.groupName || null,
+    isReel: videos.length > 0 && images.length === 0,
+  };
+}
+
+let currentSession;
+function resetSession() {
+  currentSession = null;
+}
+
+async function scrapePost(rawUrl) {
+  const visited = new Set();
+  let session;
+  try {
+    if (!validateCookies()) throw new FacebookUnavailable("Facebook cookies not configured");
+    let url = normalizeRequest(rawUrl);
+    if (currentSession?.cookies !== process.env.FB_COOKIES) {
+      currentSession = { cookies: process.env.FB_COOKIES, client: createSession(), cache: new FacebookCache() };
+    }
+    session = currentSession;
+    while (!visited.has(url) && visited.size < 8) {
+      visited.add(url);
+      const page = await session.cache.getOrLoad(url, () => loadPage(session.client, url));
+      if (!page.redirect) {
+        const { cacheable, ...result } = page;
+        return result;
+      }
+      url = page.redirect;
+    }
+    throw new FacebookUnavailable("Facebook redirect loop");
+  } catch (error) {
+    for (const key of visited) session.cache.delete(key);
+    return {
+      files: [], message: "", error: error.message, skippedLargeFiles: 0,
+      postInfo: null, authorName: null, postDate: null, likes: null, comments: null,
+      shares: null, groupName: null, isReel: false,
+    };
+  }
+}
+
+const isFacebookUrl = (rawUrl) => {
+  const parsed = facebookPageUrl(rawUrl);
+  if (!parsed) return false;
+  const { pathname: path, searchParams: query } = parsed;
+  if (/^\/share\/(?:[prv]\/)?[\w-]+\/?$/.test(path)) return true;
+  const { kind, url } = classifyFacebookUrl(parsed.href);
+  if (kind === "watch" && path.startsWith("/watch")) return /^\d+$/.test(query.get("v") || "");
+  if (kind === "photo" || kind === "photocom") return !!new URL(url).searchParams.get("fbid");
+  if (kind === "comment") return /^\d+$/.test(query.get("comment_id") || "");
+  if (kind !== "post") return true;
+  return canonicalStoryPostId(url) != null;
 };
 
 const extractFacebookUrl = (content) => {
@@ -2008,22 +1748,17 @@ const extractFacebookUrl = (content) => {
   }
 
   const urlPattern =
-    /https?:\/\/(www\.|m\.)?facebook\.com\/[^\s<>"{}|\\^`\[\]]+/gi;
+    /https?:\/\/(?:(?:www|m|mbasic|web)\.)?facebook\.com\/[^\s<>"{}|\\^`\[\]]+/gi;
   const matches = content.match(urlPattern);
 
   if (matches) {
-    for (const url of matches) {
-      if (isFacebookUrl(url)) {
-        return url;
-      }
+    for (const raw of matches) {
+      const url = raw.replace(/[.,!?;:)\]]+$/, "");
+      if (isFacebookUrl(url)) return url;
     }
   }
 
   return null;
-};
-
-const resetSession = () => {
-  session = createSession();
 };
 
 module.exports = {
