@@ -276,12 +276,41 @@ test("share redirects, direct requests and mobile tracking variants share one fe
   assert.equal(media.length, 2);
 });
 
-test("share body canonical links are resolved relative to Facebook and decoded", async t => {
+test("a shared Reel follows the redirect destination even when share_url points back to the short link", async t => {
+  const share = base + "/share/r/1H9ce8hBJd/";
+  const id = "1108868057933157";
+  const reel = base + "/reel/" + id + "/";
+  const { pages, media } = setup(t, url => url === share
+    ? redirect(reel + "?rdid=tracking&share_url=" + encodeURIComponent(share))
+    : script({ creation_story: { id, owner: { name: "Creator" }, ...delivery(video) } }));
+
+  const reply = await fb.scrapePost(share);
+  assert.equal(reply.error, null);
+  assert.equal(reply.postInfo.url, reel);
+  assert.equal(reply.isReel, true);
+  assert.deepEqual(reply.files.map(file => file.extension), ["mp4"]);
+  await fb.scrapePost(reel);
+  assert.deepEqual(pages, [share, reel]);
+  assert.deepEqual(media, [video]);
+});
+
+test("share body canonical links are resolved relative to Facebook without following the share_url backlink", async t => {
+  const share = base + "/share/p/item";
   const { pages } = setup(t, url => url.includes("/share/")
-    ? "<link href='/story.php?story_fbid=88&amp;id=9' rel='canonical'>" : post("88", "Resolved"));
-  const reply = await fb.scrapePost(base + "/share/p/item");
+    ? "<link href='/story.php?story_fbid=88&amp;id=9&amp;share_url=" + encodeURIComponent(share) + "' rel='canonical'>"
+    : post("88", "Resolved"));
+  const reply = await fb.scrapePost(share);
   assert.equal(reply.message, "Resolved");
-  assert.deepEqual(pages, [base + "/share/p/item", base + "/story.php?id=9&story_fbid=88"]);
+  assert.deepEqual(pages, [share, base + "/story.php?id=9&story_fbid=88"]);
+});
+
+test("a share_url wrapper on the original mobile link still resolves to the post", async t => {
+  const target = base + "/page/posts/88";
+  const { pages } = setup(t, () => post("88", "Mobile post"));
+  const link = "https://m.facebook.com/share/p/item?share_url=" + encodeURIComponent(target);
+  const reply = await fb.scrapePost(link);
+  assert.equal(reply.message, "Mobile post");
+  assert.deepEqual(pages, [target]);
 });
 
 test("share redirects never send cookies to other hosts or loop indefinitely", async t => {

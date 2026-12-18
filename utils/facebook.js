@@ -1089,8 +1089,10 @@ function normalizeRequest(rawUrl, base) {
   if (/^\/(?:login|checkpoint|recover|consent)(?:[./]|$)/.test(page.pathname)) {
     throw new FacebookUnavailable("Facebook requires login or account verification");
   }
-  const cleaned = extractShareUrl(page.href) || cleanFacebookUrl(page.href);
-  const url = facebookPageUrl(cleaned);
+  // Only unwrap the incoming link. On Facebook's redirect destinations,
+  // share_url can point back to the short link we just resolved.
+  const wrapped = !base && extractShareUrl(page.href);
+  const url = facebookPageUrl(wrapped || cleanFacebookUrl(page.href));
   if (!url || !isFacebookUrl(url.href)) throw new FacebookUnavailable("Unsupported Facebook link");
   const target = new URL(classifyFacebookUrl(url.href).url);
   target.searchParams.sort();
@@ -1126,7 +1128,7 @@ async function loadPage(session, url) {
       if (!candidate) continue;
       const target = facebookPageUrl(candidate, url);
       if (target && isFacebookUrl(target.href) && !target.pathname.startsWith("/share/")) {
-        return { redirect: normalizeRequest(target.href) };
+        return { redirect: normalizeRequest(candidate, url) };
       }
     }
     throw new FacebookUnavailable("Facebook share link did not resolve to a post");
