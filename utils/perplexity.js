@@ -1,8 +1,6 @@
 const axios = require("axios");
 
-const PPLX_BASE_URL =
-  process.env.PPLX_BASE_URL || "https://generativelanguage.googleapis.com/v1beta";
-const PPLX_MODEL = process.env.PPLX_MODEL || "models/gemma-4-31b-it";
+const DEFAULT_MODEL = "perplexity-web/pplx-auto";
 const MAX_REPLY_CHARS = 1024;
 
 const SYSTEM_INSTRUCTION =
@@ -10,8 +8,15 @@ const SYSTEM_INSTRUCTION =
   "Maximum 255 characters. No analysis, reasoning, explanation, or greetings. " +
   "Discord markdown is allowed. Prioritize current facts, dates, names, and numbers.";
 
+function chatCompletionsUrl() {
+  const isDev = process.env.DEV_MODE === "true" || process.env.DEV_MODE === "1";
+  const base = process.env.PPLX_BASE_URL?.trim() ||
+    (isDev ? "http://161.118.235.106:20128/v1" : "http://localhost:20128/v1");
+  return base.replace(/\/+$/, "") + "/chat/completions";
+}
+
 async function getAIReply(query) {
-  const apiKey = process.env.PPLX_KEY;
+  const apiKey = process.env.PPLX_KEY?.trim();
 
   if (!apiKey) {
     return {
@@ -23,21 +28,23 @@ async function getAIReply(query) {
 
   try {
     const response = await axios.post(
-      `${PPLX_BASE_URL}/interactions`,
+      chatCompletionsUrl(),
       {
-        model: PPLX_MODEL,
-        system_instruction: SYSTEM_INSTRUCTION,
-        input: query,
-        tools: [{ type: "google_search" }],
-        generation_config: {
-          temperature: 1,
-          max_output_tokens: 1024,
-          thinking_level: "high",
-          thinking_summaries: "none",
-        },
+        model: process.env.PPLX_MODEL?.trim() || DEFAULT_MODEL,
+        messages: [
+          { role: "system", content: SYSTEM_INSTRUCTION },
+          { role: "user", content: query },
+        ],
+        temperature: 1,
+        max_tokens: 1024,
+        stream: false,
       },
       {
-        headers: buildHeaders(apiKey),
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        maxRedirects: 0,
         timeout: 30000,
       },
     );
@@ -49,7 +56,7 @@ async function getAIReply(query) {
       return {
         content: null,
         citations: [],
-        error: `No model output (status: ${data?.status ?? "unknown"})`,
+        error: "No answer in chat completion",
       };
     }
 
@@ -59,41 +66,35 @@ async function getAIReply(query) {
       error: null,
     };
   } catch (error) {
-    console.error("Google AI search error:", error.response?.data || error.message);
+    const reason = error.response?.status || error.code || "request failed";
+    console.error("Perplexity router error:", reason);
     return {
       content: null,
       citations: [],
-      error: error.message || "Failed to get AI response",
+      error: `Perplexity router error: ${reason}`,
     };
   }
 }
 
-function buildHeaders(apiKey) {
-  return {
-    accept: "*/*",
-    "Content-Type": "application/json",
-    "x-goog-api-key": apiKey,
-  };
-}
-
-/// The answer is the `model_output` step; every other step is thinking or the
-/// search tool call. Joins all text parts in case the model emits more than one.
 function extractModelOutput(data) {
-  const step = (data?.steps || []).find((s) => s.type === "model_output");
-  return (step?.content || [])
-    .filter((part) => part.type === "text" && typeof part.text === "string")
+  const content = data?.choices?.[0]?.message?.content;
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((part) => part?.type === "text" && typeof part.text === "string")
     .map((part) => part.text)
     .join("\n")
     .trim();
 }
 
-/// google_search_result steps carry the grounding sources. Shape varies and is
-/// often empty, so anything without a url is dropped.
 function extractSearchResults(data) {
-  return (data?.steps || [])
-    .filter((s) => s.type === "google_search_result" && Array.isArray(s.result))
-    .flatMap((s) => s.result)
-    .filter((r) => r && typeof r.url === "string");
+  const message = data?.choices?.[0]?.message;
+  const sources = [data?.citations, message?.citations, data?.search_results, message?.annotations]
+    .find((items) => Array.isArray(items) && items.length);
+  // Preserve positions so a missing source cannot renumber later references.
+  return (sources || []).map((source) =>
+    typeof source === "string" ? { url: source } : source?.url_citation || source
+  );
 }
 
 function truncateReply(content) {
@@ -121,7 +122,7 @@ function parseCitations(content, searchResults) {
   const citations = [];
   for (const index of Array.from(foundIndices).sort((a, b) => a - b)) {
     const result = searchResults[index - 1];
-    if (result) {
+    if (typeof result?.url === "string" && /^https?:\/\//i.test(result.url)) {
       citations.push({
         index,
         url: result.url,
