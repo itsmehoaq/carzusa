@@ -68,7 +68,8 @@ function setup(t, load, download = url => Buffer.from(url)) {
     assert.equal(options.maxContentLength, 25 * 1024 * 1024);
     assert.throws(() => options.beforeRedirect(new URL("https://example.org/moved")), /destination/);
     media.push(url);
-    return { data: await download(url) };
+    const response = await download(url);
+    return Buffer.isBuffer(response) ? { data: response } : response;
   });
   return { pages, media };
 }
@@ -294,6 +295,30 @@ test("a shared Reel follows the redirect destination even when share_url points 
   assert.deepEqual(media, [video]);
 });
 
+test("shared videos can redirect through story.php before reaching the Reel", async t => {
+  const share = base + "/share/v/item/";
+  const story = base + "/story.php?id=7&story_fbid=88";
+  const reel = base + "/reel/88/";
+  const { pages, media } = setup(t, url => {
+    if (url === share) return redirect(story + "&share_url=" + encodeURIComponent(share));
+    if (url === story) return redirect(reel);
+    return script({ creation_story: { id: "88", owner: { name: "Creator" }, ...delivery(video) } });
+  });
+  const reply = await fb.scrapePost(share);
+  assert.equal(reply.error, null);
+  assert.deepEqual(pages, [share, story, reel]);
+  assert.deepEqual(media, [video]);
+});
+
+test("a Watch redirect that loses the requested ID stops before loading feed recommendations", async t => {
+  const watch = base + "/watch/?v=123";
+  const { pages, media } = setup(t, () => redirect("/watch/?ref=feed"));
+  const reply = await fb.scrapePost(watch);
+  assert.match(reply.error, /generic watch feed/);
+  assert.deepEqual(pages, [watch]);
+  assert.deepEqual(media, []);
+});
+
 test("share body canonical links are resolved relative to Facebook without following the share_url backlink", async t => {
   const share = base + "/share/p/item";
   const { pages } = setup(t, url => url.includes("/share/")
@@ -355,6 +380,20 @@ test("a legacy HTML photo still goes through the fallback with the supplied user
   const reply = await fb.scrapePost(base + "/page/posts/1");
   assert.equal(reply.error, null);
   assert.deepEqual(media, [image]);
+});
+
+test("Facebook can serve a JPEG from a PNG URL or an extensionless MP4", async t => {
+  const photo = script({ currMedia: { id: "12", image: { uri: "https://img.fbcdn.net/v/photo.png" } } });
+  const reel = script({ creation_story: { id: "34", owner: { name: "Creator" },
+    ...delivery("https://video.fbcdn.net/stream") } });
+  setup(t, url => url.includes("/photo.php") ? photo : reel, url => ({
+    data: Buffer.from("media"),
+    headers: { "content-type": url.endsWith(".png") ? "image/jpeg" : "video/mp4; codecs=avc1" },
+  }));
+  const imageReply = await fb.scrapePost(base + "/photo.php?fbid=12");
+  const videoReply = await fb.scrapePost(base + "/reel/34");
+  assert.equal(imageReply.files[0].extension, "jpg");
+  assert.equal(videoReply.files[0].extension, "mp4");
 });
 
 test("unavailable shells with only generic preview metadata do not create a reply", async t => {

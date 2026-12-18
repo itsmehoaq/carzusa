@@ -774,14 +774,19 @@ function parseReelContent(jsonBlocks, videoId) {
   };
 }
 
+function isGenericWatchFeed(page) {
+  return !!page && /^\/watch\/?$/.test(page.pathname) && !page.searchParams.get("v");
+}
+
 function parseWatchContent(jsonBlocks, videoId, meta = {}) {
   const objects = jsonBlocks.flatMap(b => collectObjects(b.parsed));
   const data = objects.map(node => node.result?.data).filter(Boolean);
   const results = data.filter(n => hasKeys(n.feedback || n, "comment_rendering_instance", "video_view_count_renderer"));
   const matches = node => videoId && String(node.id) === String(videoId);
   const exact = results.find(matches);
-  const generic = /^https?:\/\/[^/]+\/watch\/?$/.test(meta.canonicalUrl || "");
-  if (!exact && generic) throw new FacebookUnavailable("Facebook served the generic watch feed, not this video");
+  if (!exact && isGenericWatchFeed(facebookPageUrl(meta.canonicalUrl))) {
+    throw new FacebookUnavailable("Facebook served the generic watch feed, not this video");
+  }
   const content = exact || results.find(n => !n.id && matches(n.video || {})) ||
     (results.length === 1 && (!videoId || (!results[0].id && !results[0].video?.id)) ? results[0] : null);
   if (!content) throw new FacebookUnavailable("Requested Watch video unavailable");
@@ -1093,6 +1098,9 @@ function normalizeRequest(rawUrl, base) {
   // share_url can point back to the short link we just resolved.
   const wrapped = !base && extractShareUrl(page.href);
   const url = facebookPageUrl(wrapped || cleanFacebookUrl(page.href));
+  if (isGenericWatchFeed(url)) {
+    throw new FacebookUnavailable("Facebook served the generic watch feed, not this video");
+  }
   if (!url || !isFacebookUrl(url.href)) throw new FacebookUnavailable("Unsupported Facebook link");
   const target = new URL(classifyFacebookUrl(url.href).url);
   target.searchParams.sort();
@@ -1530,12 +1538,16 @@ function checkMediaUrl({ protocol, hostname, port }) {
   }
 }
 
+// Facebook's CDN can transcode a file without changing its URL suffix.
+const MEDIA_EXTENSIONS = new Map([
+  ["image/jpeg", "jpg"], ["image/png", "png"], ["image/gif", "gif"], ["image/webp", "webp"],
+  ["video/mp4", "mp4"], ["video/quicktime", "mov"], ["video/webm", "webm"],
+]);
+
 const downloadOne = async (url) => {
   try {
     const parsed = new URL(url);
     checkMediaUrl(parsed);
-    const extension = parsed.pathname.match(/\.(png|webp|jpe?g|gif|mp4|mov|webm)\b/i)?.[1] ||
-      (parsed.pathname.includes("/v/") ? "mp4" : "jpg");
     const response = await axios.get(url, {
       responseType: "arraybuffer",
       timeout: REQUEST_TIMEOUT,
@@ -1545,6 +1557,10 @@ const downloadOne = async (url) => {
     });
     const buffer = Buffer.isBuffer(response.data) ? response.data : Buffer.from(response.data);
     if (buffer.length > MAX_FILE_SIZE) return { tooLarge: true };
+    const mime = response.headers?.["content-type"]?.split(";")[0].trim().toLowerCase();
+    const extension = MEDIA_EXTENSIONS.get(mime) ||
+      parsed.pathname.match(/\.(png|webp|jpe?g|gif|mp4|mov|webm)\b/i)?.[1] ||
+      (parsed.pathname.includes("/v/") ? "mp4" : "jpg");
     return { buffer, extension, tooLarge: false };
   } catch (error) {
     // Axios stops reading as soon as the byte limit is crossed. Preserve the
