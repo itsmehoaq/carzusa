@@ -15,19 +15,8 @@ CREATE TABLE IF NOT EXISTS twitter_reposts (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT uq_twitter_reposts_guild_tweet UNIQUE (guild_id, tweet_key)
 );
-CREATE TABLE IF NOT EXISTS osu_users (
-  id BIGSERIAL PRIMARY KEY,
-  discord_id VARCHAR(32) NOT NULL UNIQUE,
-  osu_id BIGINT,
-  osu_username VARCHAR(64),
-  default_mode VARCHAR(16) NOT NULL DEFAULT 'osu',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
 ALTER TABLE twitter_reposts OWNER TO carzusa_app;
 ALTER SEQUENCE twitter_reposts_id_seq OWNER TO carzusa_app;
-ALTER TABLE osu_users OWNER TO carzusa_app;
-ALTER SEQUENCE osu_users_id_seq OWNER TO carzusa_app;
 CREATE INDEX IF NOT EXISTS idx_twitter_reposts_lookup ON twitter_reposts (guild_id, tweet_key);
 COMMIT;
 \else
