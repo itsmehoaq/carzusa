@@ -2,14 +2,17 @@ require("./utils/envLoader")();
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { Client, Collection, Events, GatewayIntentBits } = require("discord.js");
+const { Client, Collection, Events, GatewayIntentBits, Partials } = require("discord.js");
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMessageReactions,
   ],
+  // Reactions and deletions must also arrive for messages sent before a restart.
+  partials: [Partials.Message, Partials.Channel, Partials.Reaction],
 });
 
 client.commands = new Collection();
@@ -60,7 +63,7 @@ client.once(Events.ClientReady, (c) => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand()) return;
+  if (!interaction.isChatInputCommand() && !interaction.isMessageContextMenuCommand()) return;
   const command = interaction.client.commands.get(interaction.commandName);
   if (!command) return;
 
@@ -72,9 +75,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
       content: "There was an error while executing this command!",
       ephemeral: true,
     };
-    if (interaction.replied || interaction.deferred)
-      await interaction.followUp(replyObj);
-    else await interaction.reply(replyObj);
+    // An expired interaction must not take the whole bot down.
+    const answer = interaction.replied || interaction.deferred
+      ? interaction.followUp(replyObj)
+      : interaction.reply(replyObj);
+    await answer.catch((replyError) => console.error(replyError.message));
   }
 });
 
