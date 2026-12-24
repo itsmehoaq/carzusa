@@ -1,5 +1,8 @@
 const { Events, EmbedBuilder, AttachmentBuilder } = require("discord.js");
 const { scrapePost, extractFacebookUrl, validateCookies } = require("../utils/facebook");
+const { DomainId, extractUrls } = require("../utils/embedFixer");
+const { gate } = require("../utils/embed/pipeline");
+const { register } = require("../utils/embed/delivery");
 
 const processingCache = new Set();
 
@@ -26,10 +29,20 @@ module.exports = {
   name: Events.MessageCreate,
 
   execute: async (message) => {
-    if (message.author.bot || !message.guild) return;
+    if (!message.guild) return;
 
     const fbUrl = extractFacebookUrl(message.content);
     if (!fbUrl) return;
+    // `$link` and `<link>` opt out, as for every other site.
+    if (!extractUrls(message.content).some(({ url }) => url.startsWith(fbUrl))) return;
+
+    const settings = await gate(message);
+    // A server that picked a Facebook fix service is handled by events/embedFixer.js.
+    if (!settings || settings.disabled_domains.includes(DomainId.FACEBOOK) || settings.fix_methods[DomainId.FACEBOOK]) {
+      processingCache.delete(cacheKey);
+      return;
+    }
+    const remember = (sent) => register(sent, { message, settings, sendType: "reply" });
 
     const cacheKey = `${message.channelId}-${fbUrl}`;
     if (processingCache.has(cacheKey)) return;
@@ -50,9 +63,11 @@ module.exports = {
 
       if (result.files.length === 0 && !result.message) return;
 
-      try {
-        await message.suppressEmbeds(true);
-      } catch {}
+      if (!settings.disable_embed_suppression) {
+        try {
+          await message.suppressEmbeds(true);
+        } catch {}
+      }
 
       const images = [];
       const videos = [];
@@ -92,15 +107,15 @@ module.exports = {
 
         const content = trimText(contentLines.join("\n"), 2000);
 
-        await message.reply({
+        await remember(await message.reply({
           content,
           files: videoAttachments,
           allowedMentions: { repliedUser: false },
-        });
+        }));
 
         if (images.length > 0) {
           const imageAttachments = images.map((img, i) => new AttachmentBuilder(img.buffer, { name: getFileName("image", i + 1, img.extension) }));
-          await message.channel.send({ files: imageAttachments });
+          await remember(await message.channel.send({ files: imageAttachments }));
         }
         return;
       }
@@ -140,11 +155,11 @@ module.exports = {
           files.push(imgAttachment);
         }
 
-        await message.reply({
+        await remember(await message.reply({
           embeds,
           files,
           allowedMentions: { repliedUser: false },
-        });
+        }));
         return;
       }
 
@@ -163,10 +178,10 @@ module.exports = {
           textEmbed.setTimestamp(result.postDate * 1000);
         }
 
-        await message.reply({
+        await remember(await message.reply({
           embeds: [textEmbed],
           allowedMentions: { repliedUser: false },
-        });
+        }));
       }
     } catch (err) {
       console.error("[FacebookFixer] Error:", err.message);

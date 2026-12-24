@@ -11,7 +11,8 @@ test("every command file serializes offline with a unique name and an execute fu
     if (!command.data && !command.execute) continue;
     assert.equal(typeof command.execute, "function", file);
     const json = command.data.toJSON();
-    assert.equal(typeof json.description, "string", file);
+    // Message context menu commands have no description.
+    if (!json.type || json.type === 1) assert.equal(typeof json.description, "string", file);
     assert.ok(!names.has(json.name), `Duplicate command ${json.name}`);
     names.add(json.name);
   }
